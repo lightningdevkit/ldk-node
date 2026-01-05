@@ -44,6 +44,8 @@ use crate::ffi::maybe_wrap;
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
+use crate::payment::payjoin::payjoin_session::PayjoinSession;
+use crate::payment::payjoin::seen_inputs::SeenInput;
 use crate::payment::{
 	ChannelPairForwardingStats, ForwardedPaymentDetails, NodeOffersMessageHandler, PaymentDetails,
 };
@@ -350,6 +352,9 @@ pub(crate) type ChannelForwardingStatsStore =
 pub(crate) type ChannelPairForwardingStatsStore =
 	DataStore<ChannelPairForwardingStats, Arc<Logger>, KeepNoEntries>;
 pub(crate) type ChannelTxFactsStore = DataStore<ChannelTxFacts, Arc<Logger>, KeepLeastRecentlyUsed>;
+
+pub(crate) type PayjoinSessionStore = DataStore<PayjoinSession, Arc<Logger>>;
+pub(crate) type PayjoinSeenInputsStore = DataStore<SeenInput, Arc<Logger>, KeepAllEntries>;
 
 /// A local, potentially user-provided, identifier of a channel.
 ///
