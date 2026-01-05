@@ -92,6 +92,19 @@ pub(crate) enum FundingAmount {
 	Max,
 }
 
+/// Where a payjoin fallback transaction stands, as returned by
+/// [`Wallet::payjoin_fallback_status`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PayjoinFallbackStatus {
+	/// Neither the fallback nor a transaction double-spending it has confirmed through
+	/// [`ANTI_REORG_DELAY`], so the fallback may still need broadcasting.
+	Unresolved,
+	/// The fallback confirmed through [`ANTI_REORG_DELAY`].
+	Confirmed,
+	/// This transaction, double-spending the fallback, confirmed through [`ANTI_REORG_DELAY`].
+	Conflicted(Transaction),
+}
+
 /// What recording an interactive funding round this node is about to sign came to, as it decides
 /// whether the round may be signed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3650,6 +3663,163 @@ impl Wallet {
 		Ok(())
 	}
 
+	/// Tags an incoming payjoin transaction as [`TransactionType::Payjoin`].
+	///
+	/// The sender broadcasts a payjoin, so we only learn the outcome once monitoring finds the
+	/// transaction, possibly after wallet sync has already recorded or even graduated it. Like a
+	/// late funding classification, this merges only the classification into an existing record
+	/// and leaves its figures, status and confirmation state to wallet sync. If no record exists
+	/// yet, one is created from `tx` and marked as pending.
+	pub(crate) async fn classify_payjoin(
+		&self, txid: Txid, tx: Option<&Transaction>,
+	) -> Result<(), Error> {
+		// Held across both stores, as wallet sync and the other classifiers do, so neither sees
+		// the record and its tracker entry out of step.
+		let stores = self.payment_stores.lock().await;
+
+		// Wallet sync keeps a transaction that replaced another, as a payjoin replacing a
+		// fallback the sender broadcast first, in the record of the one it replaced.
+		let id = self.find_payment_by_txid(txid).await?.unwrap_or(PaymentId(txid.to_byte_array()));
+		let (amount_msat, fee_paid_msat, direction) = match tx {
+			Some(tx) => self.onchain_payment_fields(tx),
+			// Wallet sync fills the values in on its next event for this txid.
+			None => (None, None, PaymentDirection::Inbound),
+		};
+		let details = PaymentDetails::new(
+			id,
+			PaymentKind::Onchain {
+				txid,
+				status: ConfirmationStatus::Unconfirmed,
+				tx_type: Some(TransactionType::Payjoin),
+			},
+			amount_msat,
+			fee_paid_msat,
+			direction,
+			PaymentStatus::Pending,
+		);
+
+		let mut classification = PaymentDetailsUpdate::new(id);
+		classification.tx_type = Some(Some(TransactionType::Payjoin));
+
+		stores
+			.mutate_payment(&id, |existing| match existing {
+				None => Some(details.clone()),
+				// A record found through its conflicts has moved on to another transaction.
+				Some(PaymentDetails { kind: PaymentKind::Onchain { txid: record_txid, .. }, .. })
+					if *record_txid != txid =>
+				{
+					None
+				},
+				Some(current) => {
+					let mut updated = current.clone();
+					updated.update(classification).then_some(updated)
+				},
+			})
+			.await?;
+
+		// The record carries the classification, so the tracker entry only needs to exist while
+		// the payment is pending.
+		self.upsert_tracked_payment(&stores, details, Vec::new()).await
+	}
+
+	/// Removes the payjoin classification from the payment of `txid`, a spend of a payjoin
+	/// sender's inputs that isn't the payjoin.
+	///
+	/// Wallet sync keeps the payjoin and a spend that replaced it in one record, which moves to
+	/// the spend but keeps the classification [`Self::classify_payjoin`] gave the payjoin, as when
+	/// a reorg lets the sender's fallback confirm in its place.
+	pub(crate) async fn unclassify_payjoin(&self, txid: Txid) -> Result<(), Error> {
+		let stores = self.payment_stores.lock().await;
+
+		let Some(id) = self.find_payment_by_txid(txid).await? else {
+			return Ok(());
+		};
+		stores
+			.mutate_payment(&id, |existing| {
+				let current = existing?;
+				match current.kind {
+					PaymentKind::Onchain {
+						txid: record_txid,
+						tx_type: Some(TransactionType::Payjoin),
+						..
+					} if record_txid == txid => {
+						let mut updated = current.clone();
+						if let PaymentKind::Onchain { ref mut tx_type, .. } = updated.kind {
+							*tx_type = None;
+						}
+						Some(updated)
+					},
+					_ => None,
+				}
+			})
+			.await?;
+		Ok(())
+	}
+
+	/// The hash of the wallet's chain tip.
+	pub(crate) fn best_block_hash(&self) -> bitcoin::BlockHash {
+		self.inner.lock().expect("lock").latest_checkpoint().hash()
+	}
+
+	/// Reports whether a payjoin fallback transaction still needs broadcasting.
+	///
+	/// The fallback spends the sender's inputs and pays us, so wallet sync picks it up, as it does
+	/// any competing spend of the sender's inputs that also pays us, such as the payjoin itself. A
+	/// competing spend paying only others never enters the wallet's graph, so to the wallet it
+	/// leaves the fallback unresolved.
+	pub(crate) fn payjoin_fallback_status(
+		&self, fallback_tx: &Transaction,
+	) -> PayjoinFallbackStatus {
+		let spends = self.spends_of_outpoints(fallback_tx.input.iter().map(|i| i.previous_output));
+		// Most confirmed first, so only the first can be buried deep enough.
+		match spends.into_iter().next() {
+			Some((tx, confirmations)) if confirmations >= ANTI_REORG_DELAY => {
+				if tx.compute_txid() == fallback_tx.compute_txid() {
+					PayjoinFallbackStatus::Confirmed
+				} else {
+					PayjoinFallbackStatus::Conflicted(tx)
+				}
+			},
+			_ => PayjoinFallbackStatus::Unresolved,
+		}
+	}
+
+	/// Returns the transactions in the wallet that spend any of `outpoints`, each with its number
+	/// of confirmations (0 while unconfirmed), most confirmed first.
+	///
+	/// Used to settle a payjoin: the payjoin, the sender's fallback, and any other spend of the
+	/// sender's inputs that pays us all reach the wallet through sync. A spend paying only others
+	/// never does.
+	pub(crate) fn spends_of_outpoints(
+		&self, outpoints: impl IntoIterator<Item = OutPoint>,
+	) -> Vec<(Transaction, u32)> {
+		let locked_wallet = self.inner.lock().expect("lock");
+		let tip_height = locked_wallet.latest_checkpoint().height();
+
+		let mut seen = HashSet::new();
+		let mut spends = Vec::new();
+		for outpoint in outpoints {
+			for spender in locked_wallet.tx_graph().outspends(outpoint) {
+				if !seen.insert(*spender) {
+					continue;
+				}
+				// `get_tx` is canonical-only, so a spend that lost a conflict doesn't count.
+				let Some(wallet_tx) = locked_wallet.get_tx(*spender) else {
+					continue;
+				};
+				let confirmations = match wallet_tx.chain_position {
+					ChainPosition::Confirmed { anchor, .. } => {
+						tip_height.saturating_sub(anchor.block_id.height).saturating_add(1)
+					},
+					ChainPosition::Unconfirmed { .. } => 0,
+				};
+				spends.push((wallet_tx.tx_node.tx.as_ref().clone(), confirmations));
+			}
+		}
+		spends.sort_by(|a, b| b.1.cmp(&a.1));
+		spends
+	}
+
 	/// Merges duplicate records wallet sync created for this funding payment's candidates before
 	/// they were recorded as such. Sync re-keys an event for a round it cannot attribute to the
 	/// funding record — not yet a candidate, so the funding-status gate reports it foreign — to
@@ -4399,6 +4569,46 @@ impl Wallet {
 
 		Ok(new_txid)
 	}
+
+	/// Check if a script belongs to this wallet
+	pub(crate) fn is_mine(&self, script: ScriptBuf) -> Result<bool, Error> {
+		let locked_wallet = self.inner.lock().expect("lock");
+		Ok(locked_wallet.is_mine(script))
+	}
+
+	/// Check if an outpoint belongs to this wallet.
+	pub(crate) fn is_my_outpoint(&self, outpoint: &OutPoint) -> Result<bool, Error> {
+		let locked_wallet = self.inner.lock().expect("lock");
+
+		let script_pubkey = match locked_wallet.tx_details(outpoint.txid) {
+			Some(details) => match details.tx.output.get(outpoint.vout as usize) {
+				Some(txout) => txout.script_pubkey.clone(),
+				None => return Ok(false),
+			},
+			None => return Ok(false),
+		};
+
+		Ok(locked_wallet.is_mine(script_pubkey))
+	}
+
+	#[allow(deprecated)]
+	pub(crate) fn process_psbt(&self, mut psbt: Psbt) -> Result<Psbt, Error> {
+		let locked_wallet = self.inner.lock().expect("lock");
+
+		let sign_options = SignOptions { trust_witness_utxo: true, ..Default::default() };
+
+		locked_wallet.sign(&mut psbt, sign_options).map_err(|e| {
+			log_error!(self.logger, "Failed to sign PSBT: {}", e);
+			Error::WalletOperationFailed
+		})?;
+
+		// Return the signed PSBT (not extracted transaction)
+		Ok(psbt)
+	}
+
+	pub(crate) fn list_unspent_confirmed_utxos(&self) -> Result<Vec<Utxo>, Error> {
+		self.list_confirmed_utxos_inner().map_err(|()| Error::WalletOperationFailed)
+	}
 }
 
 /// Whether a `tx_add_input` message carrying `prevtx` fits a Lightning message.
@@ -4928,7 +5138,7 @@ fn ldk_to_bdk_satisfaction_weight(ldk_satisfaction_weight: u64) -> Weight {
 }
 
 #[cfg(all(test, any(feature = "chain-esplora", feature = "chain-electrum")))]
-mod tests {
+pub(crate) mod tests {
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 	use bdk_chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
@@ -5240,7 +5450,7 @@ mod tests {
 
 	/// Constructs a `Wallet` around the given store, either creating a fresh BDK wallet or
 	/// loading the one the store already holds.
-	async fn new_test_wallet(store: Arc<DynStore>, load_existing: bool) -> Arc<Wallet> {
+	pub(crate) async fn new_test_wallet(store: Arc<DynStore>, load_existing: bool) -> Arc<Wallet> {
 		let logger = Arc::new(Logger::new_log_facade());
 		let mut config = Config::default();
 		config.network = Network::Regtest;
@@ -5354,7 +5564,7 @@ mod tests {
 		wallet.payment_stores.payment_tracker().get(id).await.unwrap()
 	}
 
-	async fn record_of(wallet: &Wallet, id: &PaymentId) -> Option<PaymentDetails> {
+	pub(crate) async fn record_of(wallet: &Wallet, id: &PaymentId) -> Option<PaymentDetails> {
 		wallet.payment_stores.payment_store().get(id).await.unwrap()
 	}
 
@@ -5393,7 +5603,7 @@ mod tests {
 	}
 
 	/// The transaction of the on-chain payment `details`.
-	fn onchain_txid(details: &PaymentDetails) -> Txid {
+	pub(crate) fn onchain_txid(details: &PaymentDetails) -> Txid {
 		match details.kind {
 			PaymentKind::Onchain { txid, .. } => txid,
 			_ => panic!("not an on-chain payment: {:?}", details.kind),
@@ -6399,7 +6609,7 @@ mod tests {
 
 	/// Inserts `tx` into the BDK wallet as canonically confirmed at `height`, extending the
 	/// local chain to that height.
-	fn insert_confirmed_tx(wallet: &Wallet, tx: Transaction, height: u32) {
+	pub(crate) fn insert_confirmed_tx(wallet: &Wallet, tx: Transaction, height: u32) {
 		let txid = tx.compute_txid();
 		let mut locked = wallet.inner.lock().unwrap();
 		let block =
@@ -6442,7 +6652,7 @@ mod tests {
 
 	/// Inserts `tx` into the BDK wallet as canonically unconfirmed (seen in the mempool), with
 	/// its spends of the wallet's outputs signed.
-	fn insert_unconfirmed_tx(wallet: &Wallet, tx: Transaction) {
+	pub(crate) fn insert_unconfirmed_tx(wallet: &Wallet, tx: Transaction) {
 		let tx = sign_wallet_inputs(wallet, tx);
 		let txid = tx.compute_txid();
 		let mut locked = wallet.inner.lock().unwrap();
@@ -6536,7 +6746,7 @@ mod tests {
 
 	/// Lets wallet sync observe `tx` as an unconfirmed wallet transaction: the wallet takes it in
 	/// and the sync event it yields is handled.
-	async fn observe_unconfirmed(wallet: &Wallet, tx: &Transaction) {
+	pub(crate) async fn observe_unconfirmed(wallet: &Wallet, tx: &Transaction) {
 		insert_unconfirmed_tx(wallet, tx.clone());
 		let event = WalletEvent::TxUnconfirmed {
 			txid: tx.compute_txid(),
@@ -6544,6 +6754,39 @@ mod tests {
 			old_block_time: None,
 		};
 		wallet.update_payment_store(vec![event]).await.unwrap();
+	}
+
+	/// Lets wallet sync observe `tx` confirmed at `height`, replacing `replaced` if given: the
+	/// wallet takes it in and the sync events it yields are handled.
+	#[cfg(feature = "chain-esplora")]
+	pub(crate) async fn observe_confirmed(
+		wallet: &Wallet, tx: &Transaction, height: u32, replaced: Option<&Transaction>,
+	) {
+		insert_confirmed_tx(wallet, tx.clone(), height);
+		let txid = tx.compute_txid();
+		let mut events = vec![WalletEvent::TxConfirmed {
+			txid,
+			tx: Arc::new(tx.clone()),
+			block_time: confirmed_block_time(height),
+			old_block_time: None,
+		}];
+		if let Some(replaced) = replaced {
+			let conflicts = replaced
+				.input
+				.iter()
+				.enumerate()
+				.filter(|(_, txin)| {
+					tx.input.iter().any(|spend| spend.previous_output == txin.previous_output)
+				})
+				.map(|(vin, _)| (vin, txid))
+				.collect();
+			events.push(WalletEvent::TxReplaced {
+				txid: replaced.compute_txid(),
+				tx: Arc::new(replaced.clone()),
+				conflicts,
+			});
+		}
+		wallet.update_payment_store(events).await.unwrap();
 	}
 
 	/// Records the payment wallet sync creates for `tx` without the wallet taking the transaction
@@ -12388,7 +12631,7 @@ mod tests {
 	}
 
 	/// Builds a transaction spending `outpoint` into the wallet.
-	fn tx_spending(wallet: &Wallet, outpoint: OutPoint) -> Transaction {
+	pub(crate) fn tx_spending(wallet: &Wallet, outpoint: OutPoint) -> Transaction {
 		let script_pubkey = wallet
 			.inner
 			.lock()
@@ -12428,7 +12671,7 @@ mod tests {
 	}
 
 	/// Moves the wallet's chain tip to `height` without running the chain tip pass.
-	fn set_chain_tip(wallet: &Wallet, height: u32) {
+	pub(crate) fn set_chain_tip(wallet: &Wallet, height: u32) {
 		let mut locked = wallet.inner.lock().unwrap();
 		let chain = locked.latest_checkpoint().insert(block_id_at(height));
 		locked.apply_update(Update { chain: Some(chain), ..Default::default() }).unwrap();
@@ -13778,5 +14021,184 @@ mod tests {
 		assert!(Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
 			.is_ok());
+	}
+
+	/// Two inputs of a payjoin sender, unknown to the wallet.
+	fn payjoin_sender_outpoints() -> [OutPoint; 2] {
+		[
+			OutPoint { txid: Txid::from_byte_array([50u8; 32]), vout: 0 },
+			OutPoint { txid: Txid::from_byte_array([51u8; 32]), vout: 1 },
+		]
+	}
+
+	pub(crate) fn tx_type_of(payment: &PaymentDetails) -> Option<TransactionType> {
+		match &payment.kind {
+			PaymentKind::Onchain { tx_type, .. } => tx_type.clone(),
+			_ => panic!("not an on-chain payment: {:?}", payment.kind),
+		}
+	}
+
+	#[tokio::test]
+	async fn spends_of_outpoints_lists_most_confirmed_first() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let [first, second] = payjoin_sender_outpoints();
+		assert!(wallet.spends_of_outpoints([first, second]).is_empty());
+
+		let unconfirmed = tx_spending(&wallet, first);
+		insert_unconfirmed_tx(&wallet, unconfirmed.clone());
+		assert_eq!(wallet.spends_of_outpoints([first, second]), vec![(unconfirmed.clone(), 0)]);
+
+		let confirmed = tx_spending(&wallet, second);
+		insert_confirmed_tx(&wallet, confirmed.clone(), 10);
+		set_chain_tip(&wallet, 12);
+		assert_eq!(
+			wallet.spends_of_outpoints([first, second]),
+			vec![(confirmed, 3), (unconfirmed.clone(), 0)]
+		);
+
+		// Only spends of the given outpoints count.
+		assert_eq!(wallet.spends_of_outpoints([first]), vec![(unconfirmed, 0)]);
+	}
+
+	#[tokio::test]
+	async fn spends_of_outpoints_lists_a_spend_once_and_skips_non_canonical() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let [first, second] = payjoin_sender_outpoints();
+
+		let mut spend = tx_spending(&wallet, first);
+		spend.input.push(bitcoin::TxIn { previous_output: second, ..Default::default() });
+		insert_unconfirmed_tx(&wallet, spend.clone());
+		assert_eq!(wallet.spends_of_outpoints([first, second]), vec![(spend.clone(), 0)]);
+
+		evict_tx(&wallet, spend.compute_txid());
+		assert!(wallet.spends_of_outpoints([first, second]).is_empty());
+	}
+
+	/// A reorg lets the sender's fallback confirm in place of the payjoin. Wallet sync moves the
+	/// payjoin's record to the fallback rather than leaving it pending beside a new one, and
+	/// settling the session then drops the payjoin classification from it.
+	#[tokio::test]
+	async fn fallback_replacing_a_payjoin_takes_over_its_record_unclassified() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let [sender_outpoint, _] = payjoin_sender_outpoints();
+
+		let payjoin = tx_spending(&wallet, sender_outpoint);
+		let payjoin_txid = payjoin.compute_txid();
+		observe_unconfirmed(&wallet, &payjoin).await;
+		wallet.classify_payjoin(payjoin_txid, Some(&payjoin)).await.unwrap();
+
+		let fallback = tx_spending(&wallet, sender_outpoint);
+		let fallback_txid = fallback.compute_txid();
+		insert_confirmed_tx(&wallet, fallback.clone(), 10);
+		let events = vec![
+			WalletEvent::TxReplaced {
+				txid: payjoin_txid,
+				tx: Arc::new(payjoin),
+				conflicts: vec![(0, fallback_txid)],
+			},
+			WalletEvent::TxConfirmed {
+				txid: fallback_txid,
+				tx: Arc::new(fallback),
+				block_time: confirmed_block_time(10),
+				old_block_time: None,
+			},
+		];
+		wallet.update_payment_store(events).await.unwrap();
+
+		let payjoin_id = PaymentId(payjoin_txid.to_byte_array());
+		let payment = record_of(&wallet, &payjoin_id).await.expect("record");
+		assert_eq!(onchain_txid(&payment), fallback_txid);
+		assert_eq!(tx_type_of(&payment), Some(TransactionType::Payjoin));
+		assert!(record_of(&wallet, &PaymentId(fallback_txid.to_byte_array())).await.is_none());
+
+		wallet.unclassify_payjoin(fallback_txid).await.unwrap();
+		let payment = record_of(&wallet, &payjoin_id).await.expect("record");
+		assert_eq!(onchain_txid(&payment), fallback_txid);
+		assert_eq!(tx_type_of(&payment), None);
+
+		// The payjoin it replaced no longer owns the record, so it isn't classified again.
+		wallet.classify_payjoin(payjoin_txid, None).await.unwrap();
+		let payment = record_of(&wallet, &payjoin_id).await.expect("record");
+		assert_eq!(tx_type_of(&payment), None);
+	}
+
+	/// The sender broadcast its fallback and then the payjoin, which replaced it. The payjoin is
+	/// classified on the record wallet sync moved to it, rather than on a second record of its own.
+	#[tokio::test]
+	async fn payjoin_replacing_a_fallback_is_classified_on_its_record() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let [sender_outpoint, _] = payjoin_sender_outpoints();
+
+		let fallback = tx_spending(&wallet, sender_outpoint);
+		let fallback_txid = fallback.compute_txid();
+		observe_unconfirmed(&wallet, &fallback).await;
+
+		let payjoin = tx_spending(&wallet, sender_outpoint);
+		let payjoin_txid = payjoin.compute_txid();
+		apply_unconfirmed_txs(&wallet, [(payjoin.clone(), 200)]);
+		let events = vec![
+			WalletEvent::TxReplaced {
+				txid: fallback_txid,
+				tx: Arc::new(fallback),
+				conflicts: vec![(0, payjoin_txid)],
+			},
+			WalletEvent::TxUnconfirmed {
+				txid: payjoin_txid,
+				tx: Arc::new(payjoin.clone()),
+				old_block_time: None,
+			},
+		];
+		wallet.update_payment_store(events).await.unwrap();
+		wallet.classify_payjoin(payjoin_txid, Some(&payjoin)).await.unwrap();
+
+		let fallback_id = PaymentId(fallback_txid.to_byte_array());
+		let payment = record_of(&wallet, &fallback_id).await.expect("record");
+		assert_eq!(onchain_txid(&payment), payjoin_txid);
+		assert_eq!(tx_type_of(&payment), Some(TransactionType::Payjoin));
+		assert!(record_of(&wallet, &PaymentId(payjoin_txid.to_byte_array())).await.is_none());
+	}
+
+	#[tokio::test]
+	async fn payjoin_fallback_stays_unresolved_until_buried() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let fallback = tx_spending(&wallet, payjoin_sender_outpoints()[0]);
+
+		// Not yet seen by wallet sync.
+		assert_eq!(wallet.payjoin_fallback_status(&fallback), PayjoinFallbackStatus::Unresolved);
+
+		insert_unconfirmed_tx(&wallet, fallback.clone());
+		assert_eq!(wallet.payjoin_fallback_status(&fallback), PayjoinFallbackStatus::Unresolved);
+
+		insert_confirmed_tx(&wallet, fallback.clone(), 10);
+		set_chain_tip(&wallet, 10 + ANTI_REORG_DELAY - 2);
+		assert_eq!(wallet.payjoin_fallback_status(&fallback), PayjoinFallbackStatus::Unresolved);
+
+		set_chain_tip(&wallet, 10 + ANTI_REORG_DELAY - 1);
+		assert_eq!(wallet.payjoin_fallback_status(&fallback), PayjoinFallbackStatus::Confirmed);
+	}
+
+	#[tokio::test]
+	async fn payjoin_fallback_is_conflicted_by_a_buried_double_spend() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let fallback = tx_spending(&wallet, payjoin_sender_outpoints()[0]);
+		// A different transaction spending the same sender input, such as the payjoin.
+		let payjoin = tx_spending(&wallet, payjoin_sender_outpoints()[0]);
+		assert_ne!(payjoin.compute_txid(), fallback.compute_txid());
+
+		insert_confirmed_tx(&wallet, payjoin.clone(), 10);
+		set_chain_tip(&wallet, 10 + ANTI_REORG_DELAY - 2);
+		assert_eq!(wallet.payjoin_fallback_status(&fallback), PayjoinFallbackStatus::Unresolved);
+
+		set_chain_tip(&wallet, 10 + ANTI_REORG_DELAY - 1);
+		assert_eq!(
+			wallet.payjoin_fallback_status(&fallback),
+			PayjoinFallbackStatus::Conflicted(payjoin)
+		);
 	}
 }

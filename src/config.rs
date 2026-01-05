@@ -224,6 +224,37 @@ pub(crate) const LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY: Duration = Duration::f
 // thereafter until every configured LSP has been discovered.
 pub(crate) const LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 
+// The time interval at which we resume persisted payjoin sessions.
+pub(crate) const PAYJOIN_RESUME_INTERVAL: Duration = Duration::from_secs(15);
+
+// How long we hold back a payjoin session that failed to advance.
+pub(crate) const PAYJOIN_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+
+// The duration after which completed or failed payjoin sessions are cleaned up (24 hours).
+pub(crate) const PAYJOIN_SESSION_CLEANUP_AGE_SECS: u64 = 24 * 60 * 60;
+
+// How long we remember a payjoin sender's input whose spend we never saw buried (30 days). Until
+// then, a sender reusing it to probe our UTXOs is declined.
+pub(crate) const PAYJOIN_SEEN_INPUT_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+// How long we keep rebroadcasting a payjoin fallback transaction that neither confirms nor is seen
+// double-spent (1 week). The sender may have double-spent it to someone else, which the wallet
+// never sees.
+pub(crate) const PAYJOIN_FALLBACK_REBROADCAST_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+
+// The interval at which we check for old payjoin sessions to clean up (1 hour).
+pub(crate) const PAYJOIN_SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+// Payjoin directory responses are OHTTP-encapsulated and small.
+pub(crate) const PAYJOIN_MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+// The timeout after which we abort a payjoin relay operation.
+pub(crate) const PAYJOIN_RELAY_TIMEOUT_SECS: u64 = 60;
+
+// The default timeout after which we abort a transaction lookup operation.
+#[cfg(feature = "chain-bitcoind")]
+pub(crate) const DEFAULT_TX_LOOKUP_TIMEOUT_SECS: u64 = 10;
+
 /// The mode used for tracking forwarded payments.
 ///
 /// In either mode, a forward is tracked only when it has exactly one incoming HTLC and one outgoing
@@ -273,8 +304,9 @@ impl Default for ForwardedPaymentTrackingMode {
 	feature = "unified-payments",
 	doc = "| `hrn_config`                           | HumanReadableNamesConfig::default()  |"
 )]
-/// | `manually_handle_unknown_bolt11_payments` | false                              |
+/// | `manually_handle_unknown_bolt11_payments` | false                             |
 /// | `forwarded_payment_tracking_mode`      | Stats                               |
+/// | `payjoin_config`                       | None                                 |
 ///
 /// See [`AnchorChannelsConfig`], [`RouteParametersConfig`], and
 /// [`ForwardedPaymentTrackingMode`] for more information regarding their respective default values.
@@ -378,6 +410,8 @@ pub struct Config {
 	pub manually_handle_unknown_bolt11_payments: bool,
 	/// The mode used for tracking forwarded payments.
 	pub forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode,
+	/// Configuration options for Payjoin payments.
+	pub payjoin_config: Option<PayjoinConfig>,
 }
 
 impl Default for Config {
@@ -402,6 +436,7 @@ impl Default for Config {
 			hrn_config: HumanReadableNamesConfig::default(),
 			manually_handle_unknown_bolt11_payments: false,
 			forwarded_payment_tracking_mode: ForwardedPaymentTrackingMode::default(),
+			payjoin_config: None,
 		}
 	}
 }
@@ -959,13 +994,39 @@ pub enum AsyncPaymentsRole {
 	Server,
 }
 
+/// Configuration options for PayJoin payments.
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct PayjoinConfig {
+	/// The URL of the Payjoin directory
+	pub payjoin_directory: String,
+	/// The URLs of the OHTTP relays to use when reaching the Payjoin directory.
+	pub ohttp_relays: Vec<String>,
+}
+
+impl PayjoinConfig {
+	/// Whether the directory and at least one relay are given, all as `http` or `https` URLs.
+	///
+	/// Parsed as payjoin parses them when it uses them, so whatever passes here, payjoin accepts.
+	pub(crate) fn is_valid(&self) -> bool {
+		let is_http_url = |url: &str| {
+			payjoin::Url::parse(url)
+				.map(|url| url.scheme() == "http" || url.scheme() == "https")
+				.unwrap_or(false)
+		};
+		is_http_url(&self.payjoin_directory)
+			&& !self.ohttp_relays.is_empty()
+			&& self.ohttp_relays.iter().all(|relay| is_http_url(relay))
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::str::FromStr;
 
 	use super::{
 		clamp_full_scan_stop_gap, default_user_config, may_announce_channel, AnnounceError, Config,
-		ElectrumSyncConfig, EsploraSyncConfig, NodeAlias, SocketAddress,
+		ElectrumSyncConfig, EsploraSyncConfig, NodeAlias, PayjoinConfig, SocketAddress,
 		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 	};
 
@@ -1062,5 +1123,24 @@ mod tests {
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP), MAX_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(0), MIN_FULL_SCAN_STOP_GAP);
 		assert_eq!(clamp_full_scan_stop_gap(MAX_FULL_SCAN_STOP_GAP + 1), MAX_FULL_SCAN_STOP_GAP);
+	}
+
+	#[test]
+	fn payjoin_config_needs_http_urls_and_a_relay() {
+		let config = |directory: &str, relays: &[&str]| PayjoinConfig {
+			payjoin_directory: directory.to_string(),
+			ohttp_relays: relays.iter().map(|relay| relay.to_string()).collect(),
+		};
+
+		assert!(config("https://payjo.in", &["https://pj.bobspacebkk.com"]).is_valid());
+		// Plain http, as for a local directory and relay on regtest.
+		assert!(config("http://127.0.0.1:8080", &["http://localhost:3000"]).is_valid());
+
+		assert!(!config("https://payjo.in", &[]).is_valid());
+		assert!(!config("ftp://payjo.in", &["https://pj.bobspacebkk.com"]).is_valid());
+		assert!(!config("https://payjo.in", &["https://pj.bobspacebkk.com", "socks5://relay"])
+			.is_valid());
+		assert!(!config("not a url", &["https://pj.bobspacebkk.com"]).is_valid());
+		assert!(!config("https://payjo.in", &["payjo.in"]).is_valid());
 	}
 }

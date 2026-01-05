@@ -16,6 +16,7 @@ pub(crate) mod forwarding_store;
 mod hrn;
 mod metadata;
 mod onchain;
+pub(crate) mod payjoin;
 mod spontaneous;
 pub(crate) mod store;
 #[cfg(feature = "unified-payments")]
@@ -33,6 +34,10 @@ pub use forwarding::{
 pub(crate) use hrn::HRNResolver;
 pub(crate) use metadata::PaymentMetadata;
 pub use onchain::OnchainPayment;
+pub use payjoin::{
+	PayjoinPayment, PayjoinReceiveSession, PayjoinSessionDetails, PayjoinSessionKind,
+	PayjoinSessionStatus,
+};
 pub use spontaneous::SpontaneousPayment;
 pub use store::{
 	Channel, ConfirmationStatus, LSPS2Parameters, PageToken, PaymentDetails, PaymentDetailsPage,
