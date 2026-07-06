@@ -225,6 +225,38 @@ pub(crate) const LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY: Duration = Duration::f
 // thereafter until every configured LSP has been discovered.
 pub(crate) const LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 
+// The timeout after which we abort a LSPS5 webhook notification operation.
+pub(crate) const LSPS5_WEBHOOK_TIMEOUT_SECS: u64 = 30;
+
+// The maximum size of a response body we'll accept when delivering an LSPS5 webhook notification.
+pub(crate) const LSPS5_WEBHOOK_MAX_RESPONSE_SIZE: usize = 64 * 1024;
+
+// The time in-between checks for HTLCs approaching expiry on LSPS5 clients' channels.
+pub(crate) const LSPS5_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+// How long we wait before notifying an offline client about the same expiring HTLCs again.
+//
+// bLIP-55 suggests re-raising a notification the client hasn't reacted to after a timeout "on the
+// order of minutes". We stay well above LDK's one minute cooldown, as mobile platforms throttle
+// apps that receive too many background pushes.
+pub(crate) const LSPS5_EXPIRY_RENOTIFY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+// The number of blocks before an HTLC's deadline at which we start notifying offline LSPS5 clients.
+//
+// bLIP-55 defines `lsps5.expiry_soon` as a time-bound contract being within 24 blocks of the
+// height at which we'd be forced to close the channel, so we don't notify any earlier than that.
+pub(crate) const LSPS5_EXPIRY_NOTIFICATION_THRESHOLD_BLOCKS: u32 = 24;
+
+/// How long an LSPS5 service holds an HTLC intercepted for an offline client while waiting for
+/// them to come online.
+///
+/// LDK recommends a short timeout for intercepted HTLCs, so this caps how long we wait before
+/// failing the HTLC back to the sender.
+pub const LSPS5_INTERCEPT_HOLD_TIMEOUT: Duration = Duration::from_secs(10);
+
+// How often we re-check whether a woken LSPS5 client's channel is ready to forward over.
+pub(crate) const LSPS5_INTERCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 /// The mode used for tracking forwarded payments.
 ///
 /// In either mode, a forward is tracked only when it has exactly one incoming HTLC and one outgoing

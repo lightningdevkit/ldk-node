@@ -22,6 +22,7 @@ use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceCo
 use lightning_types::payment::PaymentHash;
 
 use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator};
+use crate::liquidity::service::lsps5::LSPS5ServiceLiquiditySource;
 use crate::logger::{log_error, log_trace, LdkLogger};
 use crate::types::{ChannelManager, KeysManager, LiquidityManager, PeerManager, Wallet};
 use crate::{total_anchor_channels_reserve_sats, Config};
@@ -45,6 +46,7 @@ where
 	pub(crate) peer_manager: RwLock<Option<Weak<PeerManager>>>,
 	pub(crate) keys_manager: Arc<KeysManager>,
 	pub(crate) liquidity_manager: Arc<LiquidityManager>,
+	pub(crate) lsps5_service: Arc<LSPS5ServiceLiquiditySource<L>>,
 	pub(crate) config: Arc<Config>,
 	pub(crate) logger: L,
 }
@@ -61,8 +63,6 @@ pub struct LSPS2ServiceConfig {
 	///
 	/// If set, only requests matching this token will be accepted.
 	pub require_token: Option<String>,
-	/// Indicates whether the LSPS service will be announced via the gossip network.
-	pub advertise_service: bool,
 	/// The fee we withhold for the channel open from the initial payment.
 	///
 	/// This fee is proportional to the client-requested amount, in parts-per-million.
@@ -211,23 +211,36 @@ where
 		&self, intercept_scid: u64, intercept_id: InterceptId, expected_outbound_amount_msat: u64,
 		payment_hash: PaymentHash, inbound_amount_msat: u64,
 	) {
-		if let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() {
-			if let Err(e) = lsps2_service_handler
-				.htlc_intercepted(
-					intercept_scid,
-					intercept_id,
-					expected_outbound_amount_msat,
-					payment_hash,
-					inbound_amount_msat,
-				)
-				.await
-			{
-				log_error!(
-					self.logger,
-					"LSPS2 service failed to handle HTLCIntercepted event: {:?}",
-					e
-				);
+		let Some(lsps2_service_handler) = self.liquidity_manager.lsps2_service_handler() else {
+			// We only get here for HTLCs no other service claimed, e.g. ones intercepted for an
+			// offline LSPS5 client whose channel we could no longer resolve. Nothing else will
+			// pick them up, so fail them back now rather than hold them until they near expiry.
+			log_error!(
+				self.logger,
+				"Failing back HTLC intercepted for unknown SCID {}: no LSPS2 service configured.",
+				intercept_scid
+			);
+			if let Err(e) = self.channel_manager.fail_intercepted_htlc(intercept_id) {
+				log_error!(self.logger, "Failed to fail back intercepted HTLC: {:?}", e);
 			}
+			return;
+		};
+
+		if let Err(e) = lsps2_service_handler
+			.htlc_intercepted(
+				intercept_scid,
+				intercept_id,
+				expected_outbound_amount_msat,
+				payment_hash,
+				inbound_amount_msat,
+			)
+			.await
+		{
+			log_error!(
+				self.logger,
+				"LSPS2 service failed to handle HTLCIntercepted event: {:?}",
+				e
+			);
 		}
 	}
 
@@ -493,6 +506,11 @@ where
 						"Failed to open LSPS2 channel to {} due to peer not being connected.",
 						their_network_key,
 					);
+
+					// Wake the client via any LSPS5 webhooks it registered, so it's online if the
+					// payment is attempted again and we can open the channel then.
+					self.lsps5_service.notify_payment_incoming(their_network_key);
+
 					// TODO: We fail the payment back here. Eventually we will need to remember
 					// the pending requests and regularly retry opening the channel until we
 					// succeed.

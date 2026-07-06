@@ -54,6 +54,7 @@ pub use lightning_liquidity::lsps0::ser::LSPSDateTime;
 pub use lightning_liquidity::lsps1::msgs::{
 	LSPS1ChannelInfo, LSPS1OrderId, LSPS1OrderParams, LSPS1PaymentState,
 };
+pub use lightning_liquidity::lsps5::service::LSPS5ServiceConfig;
 use lightning_types::features::{
 	Bolt11InvoiceFeatures as LdkBolt11InvoiceFeatures,
 	Bolt12InvoiceFeatures as LdkBolt12InvoiceFeatures, ChannelFeatures as LdkChannelFeatures,
@@ -3105,6 +3106,15 @@ pub struct CounterpartyForwardingInfo {
 	/// The minimum difference in cltv_expiry between an ingoing HTLC and its outgoing counterpart,
 	/// such that the outgoing HTLC is forwardable to this counterparty.
 	pub cltv_expiry_delta: u16,
+}
+
+/// Server-side configuration options for [bLIP-55 / LSPS5] webhook registration.
+///
+/// [bLIP-55 / LSPS5]: https://github.com/lightning/blips/blob/master/blip-0055.md
+#[uniffi::remote(Record)]
+pub struct LSPS5ServiceConfig {
+	/// Maximum number of webhooks allowed per client.
+	pub max_webhooks_per_client: u32,
 }
 
 #[cfg(test)]
