@@ -3212,7 +3212,7 @@ async fn do_connection_restart_behavior(persist: bool) {
 	assert!(peer_details_a.is_connected);
 
 	// Wait for node B to register the inbound connection.
-	common::exponential_backoff_poll(|| {
+	common::exponential_backoff_poll("node B to register the inbound connection", || {
 		node_b.list_peers().iter().any(|p| p.is_connected).then_some(())
 	})
 	.await;
@@ -3230,7 +3230,7 @@ async fn do_connection_restart_behavior(persist: bool) {
 
 	if persist {
 		// Wait for the reconnect to happen.
-		common::exponential_backoff_poll(|| {
+		common::exponential_backoff_poll("the nodes to reconnect", || {
 			let is_connected = |node: &TestNode| node.list_peers().iter().any(|p| p.is_connected);
 			(is_connected(&node_a) && is_connected(&node_b)).then_some(())
 		})
