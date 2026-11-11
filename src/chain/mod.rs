@@ -7,7 +7,7 @@
 
 #[cfg(feature = "chain-bitcoind")]
 pub(crate) mod bitcoind;
-#[cfg(feature = "chain-electrum")]
+#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 mod electrum;
 #[cfg(feature = "chain-esplora")]
 mod esplora;
@@ -25,13 +25,13 @@ use lightning::chain::{BlockLocator, Filter};
 
 #[cfg(feature = "chain-bitcoind")]
 use crate::chain::bitcoind::{BitcoindChainSource, UtxoSourceClient};
-#[cfg(feature = "chain-electrum")]
+#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 use crate::chain::electrum::ElectrumChainSource;
 #[cfg(feature = "chain-esplora")]
 use crate::chain::esplora::EsploraChainSource;
 #[cfg(feature = "chain-bitcoind")]
 use crate::config::BitcoindRestClientConfig;
-#[cfg(feature = "chain-electrum")]
+#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 use crate::config::ElectrumSyncConfig;
 #[cfg(feature = "chain-esplora")]
 use crate::config::EsploraSyncConfig;
@@ -157,7 +157,7 @@ pub(crate) struct ChainSource {
 enum ChainSourceKind {
 	#[cfg(feature = "chain-esplora")]
 	Esplora(EsploraChainSource),
-	#[cfg(feature = "chain-electrum")]
+	#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 	Electrum(ElectrumChainSource),
 	#[cfg(feature = "chain-bitcoind")]
 	Bitcoind(BitcoindChainSource),
@@ -272,7 +272,7 @@ impl ChainSource {
 		Ok((Self { kind, registered_txids, tx_broadcaster, logger }, None))
 	}
 
-	#[cfg(feature = "chain-electrum")]
+	#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 	pub(crate) fn new_electrum(
 		server_url: String, sync_config: ElectrumSyncConfig,
 		fee_estimator: Arc<OnchainFeeEstimator>, tx_broadcaster: Arc<Broadcaster>,
@@ -342,9 +342,10 @@ impl ChainSource {
 		(Self { kind, registered_txids, tx_broadcaster, logger }, best_block)
 	}
 
+	#[cfg_attr(not(all(feature = "chain-electrum", buggy_electrum_sync)), allow(unused_variables))]
 	pub(crate) fn start(&self, runtime: Arc<Runtime>) -> Result<(), Error> {
 		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.start(runtime)?,
 			_ => {
 				// Nothing to do for other chain sources.
@@ -355,7 +356,7 @@ impl ChainSource {
 
 	pub(crate) fn stop(&self) {
 		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.stop(),
 			_ => {
 				// Nothing to do for other chain sources.
@@ -365,7 +366,7 @@ impl ChainSource {
 
 	pub(crate) fn begin_shutdown(&self) {
 		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.begin_shutdown(),
 			_ => {
 				// Other chain sources don't leave synchronous callbacks running after their
@@ -392,7 +393,7 @@ impl ChainSource {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(_) => true,
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum { .. } => true,
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind { .. } => false,
@@ -442,7 +443,7 @@ impl ChainSource {
 					)
 					.await
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(source) => {
 				source
 					.sync_lightning_wallet(
@@ -488,7 +489,7 @@ impl ChainSource {
 					return;
 				}
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				if let Some(background_sync_config) =
 					electrum_chain_source.sync_config.background_sync_config.as_ref()
@@ -600,7 +601,7 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.sync_onchain_wallet(onchain_wallet).await
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source.sync_onchain_wallet(onchain_wallet).await
 			},
@@ -632,7 +633,7 @@ impl ChainSource {
 					)
 					.await
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source
 					.sync_lightning_wallet(
@@ -673,7 +674,7 @@ impl ChainSource {
 				// `sync_onchain_wallet` and `sync_lightning_wallet`. So nothing to do here.
 				unreachable!("Listeners will be synced via transction-based syncing")
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum { .. } => {
 				// In Electrum mode we sync lightning and onchain wallets via
 				// `sync_onchain_wallet` and `sync_lightning_wallet`. So nothing to do here.
@@ -700,7 +701,7 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.update_fee_rate_estimates().await
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source.update_fee_rate_estimates().await
 			},
@@ -723,7 +724,7 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.validate_zero_fee_commitments_support().await
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source.validate_zero_fee_commitments_support().await
 			},
@@ -743,7 +744,7 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.process_transaction_broadcast(package).await
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source.process_transaction_broadcast(package).await
 			},
@@ -784,7 +785,7 @@ impl Filter for ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.register_tx(txid, script_pubkey)
 			},
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source.register_tx(txid, script_pubkey)
 			},
@@ -796,7 +797,7 @@ impl Filter for ChainSource {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => esplora_chain_source.register_output(output),
-			#[cfg(feature = "chain-electrum")]
+			#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 			ChainSourceKind::Electrum(electrum_chain_source) => {
 				electrum_chain_source.register_output(output)
 			},

@@ -107,11 +107,11 @@ jobs:
       - name: Test on Rust ${{ matrix.toolchain }}
         if: "matrix.platform != 'windows-latest'"
         run: |
-          RUSTFLAGS="--cfg cycle_tests --cfg tokio_unstable" cargo test
+          RUSTFLAGS="--cfg cycle_tests --cfg tokio_unstable --cfg buggy_electrum_sync" cargo test --features chain-electrum
       - name: Test with UniFFI support on Rust ${{ matrix.toolchain }}
         if: "matrix.platform != 'windows-latest' && matrix.build-uniffi"
         run: |
-          RUSTFLAGS="--cfg cycle_tests" cargo test --no-default-features --features uniffi-default
+          RUSTFLAGS="--cfg cycle_tests --cfg buggy_electrum_sync" cargo test --no-default-features --features uniffi-default,chain-electrum
 
   linting:
     name: Linting

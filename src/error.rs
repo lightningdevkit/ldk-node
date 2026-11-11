@@ -60,6 +60,8 @@ pub enum Error {
 	PayerProofCreationFailed,
 	/// A signing operation for transaction failed.
 	OnchainTxSigningFailed,
+	/// Signing a message failed.
+	MessageSigningFailed,
 	/// A transaction sync operation failed.
 	TxSyncFailed,
 	/// A transaction sync operation timed out.
@@ -183,6 +185,7 @@ impl fmt::Display for Error {
 			Self::WalletOperationTimeout => write!(f, "A wallet operation timed out."),
 			Self::PayerProofCreationFailed => write!(f, "Failed to create payer proof."),
 			Self::OnchainTxSigningFailed => write!(f, "Failed to sign given transaction."),
+			Self::MessageSigningFailed => write!(f, "Failed to sign given message."),
 			Self::TxSyncFailed => write!(f, "Failed to sync transactions."),
 			Self::TxSyncTimeout => write!(f, "Syncing transactions timed out."),
 			Self::GossipUpdateFailed => write!(f, "Failed to update gossip data."),
@@ -287,7 +290,7 @@ impl From<BdkChainCalculateFeeError> for Error {
 	}
 }
 
-#[cfg(any(feature = "chain-esplora", feature = "chain-electrum"))]
+#[cfg(any(feature = "chain-esplora", all(feature = "chain-electrum", buggy_electrum_sync)))]
 impl From<lightning_transaction_sync::TxSyncError> for Error {
 	fn from(_e: lightning_transaction_sync::TxSyncError) -> Self {
 		Self::TxSyncFailed

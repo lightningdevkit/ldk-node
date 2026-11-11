@@ -39,7 +39,7 @@ use electrsd::corepc_node::{Client as BitcoindClient, Node as BitcoinD};
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::{corepc_node, ElectrsD};
 use ldk_node::bip39::{Mnemonic, WordCount};
-#[cfg(feature = "chain-electrum")]
+#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 use ldk_node::config::ElectrumSyncConfig;
 #[cfg(feature = "chain-esplora")]
 use ldk_node::config::EsploraSyncConfig;
@@ -390,7 +390,7 @@ pub(crate) fn random_chain_source<'a>(
 		let mut sources = Vec::new();
 		#[cfg(feature = "chain-esplora")]
 		sources.push("ESPLORA".to_string());
-		#[cfg(feature = "chain-electrum")]
+		#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 		sources.push("ELECTRUM".to_string());
 		#[cfg(feature = "chain-bitcoind")]
 		{
@@ -406,7 +406,7 @@ pub(crate) fn random_chain_source<'a>(
 			println!("Randomly setting up Esplora chain syncing...");
 			TestChainSource::Esplora(electrsd)
 		},
-		#[cfg(feature = "chain-electrum")]
+		#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 		"ELECTRUM" => {
 			println!("Randomly setting up Electrum chain syncing...");
 			TestChainSource::Electrum(electrsd)
@@ -661,7 +661,7 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 pub(crate) enum TestChainSource<'a> {
 	#[cfg(feature = "chain-esplora")]
 	Esplora(&'a ElectrsD),
-	#[cfg(feature = "chain-electrum")]
+	#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 	Electrum(&'a ElectrsD),
 	#[cfg(feature = "chain-bitcoind")]
 	BitcoindRpcSync(&'a BitcoinD),
@@ -752,7 +752,7 @@ pub(crate) fn configure_chain_source(
 			}
 			builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
 		},
-		#[cfg(feature = "chain-electrum")]
+		#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 		TestChainSource::Electrum(electrsd) => {
 			let electrum_url = format!("tcp://{}", electrsd.electrum_url);
 			let mut sync_config = ElectrumSyncConfig::default();

@@ -75,7 +75,7 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 | Feature | Functionality |
 | --- | --- |
 | `chain-esplora` | Esplora chain source |
-| `chain-electrum` | Electrum chain source |
+| `chain-electrum` | Electrum chain source; also requires `RUSTFLAGS="--cfg buggy_electrum_sync"` |
 | `chain-bitcoind` | Bitcoin Core RPC and REST chain source |
 | `storage-sqlite` | SQLite storage |
 | `storage-filesystem` | Filesystem storage |
