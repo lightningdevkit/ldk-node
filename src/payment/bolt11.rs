@@ -225,6 +225,13 @@ impl Bolt11Payment {
 				log_error!(self.logger, "{}", invalid_amount_log);
 				return Err(Error::InvalidInvoice);
 			},
+			Err(Bolt11PaymentError::UnsupportedChain) => {
+				log_error!(
+					self.logger,
+					"Failed to send payment: invoice is for a different network"
+				);
+				return Err(Error::InvalidNetwork);
+			},
 			Err(Bolt11PaymentError::SendingFailed(e)) => {
 				log_error!(self.logger, "Failed to send payment: {:?}", e);
 				match e {

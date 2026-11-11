@@ -74,8 +74,8 @@ use crate::wallet::{
 	closed_channel_tracked_rounds, funding_candidates, tracked_splice_rounds, SignedFundingRecord,
 };
 use crate::{
-	hex_utils, BumpTransactionEventHandler, ChannelManager, Error, Graph, PeerInfo, PeerStore,
-	UserChannelId,
+	apply_zero_conf_splice_min_depths, hex_utils, trusts_peer_0conf, BumpTransactionEventHandler,
+	ChannelManager, Error, Graph, PeerInfo, PeerStore, UserChannelId,
 };
 
 /// Identifies the channel and counterparty that a HTLC was processed with.
@@ -2023,6 +2023,7 @@ where
 			LdkEvent::OpenChannelRequest {
 				temporary_channel_id,
 				counterparty_node_id,
+				inbound_channel_request_counter,
 				funding_satoshis,
 				channel_type,
 				channel_negotiation_type: _,
@@ -2087,13 +2088,9 @@ where
 						.try_into()
 						.expect("slice is exactly 16 bytes"),
 				);
-				let mut allow_0conf =
-					self.config.trusted_peers_0conf.contains(&counterparty_node_id);
-
-				// If the peer is a configured LSP node, additionally honor its trust_peer_0conf flag.
-				if self.liquidity_source.get_lsp_trust_0conf(&counterparty_node_id) == Some(true) {
-					allow_0conf = true;
-				}
+				// If the peer is a configured LSP node, its trust_peer_0conf flag is honored too.
+				let allow_0conf =
+					trusts_peer_0conf(&self.config, &self.liquidity_source, &counterparty_node_id);
 
 				let mut channel_override_config = None;
 
@@ -2127,6 +2124,7 @@ where
 					self.channel_manager.accept_inbound_channel_from_trusted_peer(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						inbound_channel_request_counter,
 						user_channel_id,
 						TrustedChannelFeatures::ZeroConf,
 						channel_override_config,
@@ -2135,6 +2133,7 @@ where
 					self.channel_manager.accept_inbound_channel(
 						&temporary_channel_id,
 						&counterparty_node_id,
+						inbound_channel_request_counter,
 						user_channel_id,
 						channel_override_config,
 					)
@@ -2253,6 +2252,7 @@ where
 						.handle_payment_forwarded(
 							Some(next_htlc.channel_id),
 							skimmed_fee_msat.unwrap_or(0),
+							&prev_htlcs,
 						)
 						.await;
 				}
@@ -2300,6 +2300,31 @@ where
 				let former_temporary_channel_id = former_temporary_channel_id.expect(
 					"LDK Node has only ever persisted ChannelPending events from rust-lightning 0.0.115 or later",
 				);
+
+				// The channel's minimum depth is known by now, so keep its splices zero-conf if it
+				// is. Channels this misses, e.g., if the node stops before, are covered on startup.
+				if let Some(channel) = self
+					.channel_manager
+					.list_channels_with_counterparty(&counterparty_node_id)
+					.iter()
+					.find(|channel| channel.channel_id == channel_id)
+				{
+					let trusted = trusts_peer_0conf(
+						&self.config,
+						&self.liquidity_source,
+						&counterparty_node_id,
+					);
+					if let Err(e) =
+						apply_zero_conf_splice_min_depths(&self.channel_manager, channel, trusted)
+					{
+						log_error!(
+							self.logger,
+							"Failed to set splice minimum depths of zero-conf channel {}: {:?}",
+							channel_id,
+							e
+						);
+					}
+				}
 
 				// The funding output alone says what the transaction is, and says it for every
 				// channel a batched funding opens: each channel reports its own output, and the
