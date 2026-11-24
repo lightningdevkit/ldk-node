@@ -32,7 +32,7 @@ default = [
 	"chain-esplora",
 	"chain-electrum",
 	"chain-bitcoind",
-	"storage-sqlite",
+	"storage-sqlite-bundled",
 	"storage-filesystem",
 	"storage-vss",
 	"unified-payments",
@@ -52,7 +52,8 @@ chain-electrum = [
 	"lightning-transaction-sync/electrum-rustls-ring",
 ]
 chain-bitcoind = ["dep:lightning-block-sync"]
-storage-sqlite = ["dep:rusqlite"]
+storage-sqlite = ["dep:sqlite-thin"]
+storage-sqlite-bundled = ["storage-sqlite", "sqlite-thin/bundled"]
 storage-filesystem = ["dep:lightning-persister"]
 storage-vss = ["dep:vss-client", "dep:prost"]
 storage-postgres = ["dep:tokio-postgres", "dep:native-tls", "dep:postgres-native-tls"]
@@ -67,7 +68,7 @@ uniffi-default = [
 	"uniffi",
 	"chain-esplora",
 	"chain-electrum",
-	"storage-sqlite",
+	"storage-sqlite-bundled",
 	"storage-vss",
 	"unified-payments",
 ]
@@ -106,8 +107,7 @@ bdk_wallet = { version = "3.2.0", default-features = false, features = ["std", "
 
 bitreq = { version = "0.3", default-features = false, features = ["async-https", "json-using-serde"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-# rusqlite 0.40.0 and 0.40.1 do not compile on our MSRV.
-rusqlite = { version = ">=0.31.0, <0.40.0", features = ["bundled"], optional = true }
+sqlite-thin = { version = "0.1.0", optional = true }
 bitcoin = "0.32.7"
 bip39 = { version = "3.0.0", features = ["rand"] }
 bip21 = { version = "0.5", features = ["std"], default-features = false, optional = true }
