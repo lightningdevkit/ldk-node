@@ -44,7 +44,7 @@ use crate::liquidity::client::lsps2::state::{
 };
 use crate::liquidity::client::lsps2::LSPS2Client;
 use crate::liquidity::service::lsps2::{LSPS2Service, LSPS2ServiceLiquiditySource};
-use crate::logger::{log_debug, log_error, log_info, LdkLogger, Logger};
+use crate::logger::{log_error, log_info, LdkLogger, Logger};
 use crate::runtime::Runtime;
 use crate::types::{Broadcaster, ChannelManager, DynStore, KeysManager, LiquidityManager, Wallet};
 use crate::{Config, Error};
@@ -445,7 +445,6 @@ where
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),
 			discovery_done_tx,
-			discovery_done_rx,
 			liquidity_manager,
 			logger: self.logger,
 		})
@@ -462,7 +461,6 @@ where
 	lsps2_service: Arc<LSPS2ServiceLiquiditySource<L>>,
 	pending_lsps0_discovery: Mutex<HashMap<PublicKey, PendingRequest<Vec<u16>>>>,
 	discovery_done_tx: tokio::sync::watch::Sender<bool>,
-	discovery_done_rx: tokio::sync::watch::Receiver<bool>,
 	liquidity_manager: Arc<LiquidityManager>,
 	logger: L,
 }
@@ -595,34 +593,6 @@ where
 		}
 
 		Ok(protocols)
-	}
-
-	pub(crate) async fn get_lsp_config(
-		&self, node_id: &PublicKey, protocol: u16,
-	) -> Option<LspConfig> {
-		if let Some(node) = select_lsps_for_protocol(&self.lsp_nodes, protocol, Some(node_id)) {
-			return Some(node);
-		}
-
-		let has_undiscovered_protocol =
-			self.lsp_nodes.read().expect("lock").iter().any(|n| n.supported_protocols.is_none());
-
-		// LSP protocol discovery may still be in flight, we wait briefly for it to finish, then re-check.
-		if has_undiscovered_protocol && !*self.discovery_done_rx.borrow() {
-			log_debug!(
-				self.logger,
-				"LSP {} protocols not yet discovered, waiting for protocol discovery to complete.",
-				node_id
-			);
-			let mut rx = self.discovery_done_rx.clone();
-			let _ = tokio::time::timeout(
-				Duration::from_secs(LSPS_DISCOVERY_WAIT_TIMEOUT_SECS),
-				rx.wait_for(|done| *done),
-			)
-			.await;
-		}
-
-		select_lsps_for_protocol(&self.lsp_nodes, protocol, Some(node_id))
 	}
 
 	pub(crate) fn get_undiscovered_lsps(&self) -> Vec<(PublicKey, SocketAddress)> {
