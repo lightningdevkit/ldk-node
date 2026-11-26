@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::convert::TryInto;
+pub use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -34,8 +35,8 @@ use lightning::ln::msgs::DecodeError;
 pub use lightning::ln::outbound_payment::Retry;
 pub use lightning::ln::types::ChannelId;
 use lightning::offers::invoice::Bolt12Invoice as LdkBolt12Invoice;
-pub use lightning::offers::offer::OfferId;
 use lightning::offers::offer::{Amount as LdkAmount, Offer as LdkOffer};
+pub use lightning::offers::offer::{OfferId, Quantity};
 use lightning::offers::payer_proof::{
 	PaidBolt12Invoice as LdkPaidBolt12Invoice, PayerProof as LdkPayerProof,
 };
@@ -244,6 +245,27 @@ impl From<LdkAmount> for OfferAmount {
 	}
 }
 
+uniffi::custom_type!(NonZeroU64, u64, {
+	remote,
+	try_lift: |val| {
+		Ok(NonZeroU64::try_from(val)?)
+	},
+	lower: |obj| {
+		obj.get()
+	},
+});
+
+/// Quantity of items supported by an offer.
+#[uniffi::remote(Enum)]
+pub enum Quantity {
+	/// Up to this many items, inclusive.
+	Bounded(NonZeroU64),
+	/// One or more items, without an upper bound.
+	Unbounded,
+	/// A single item, without an explicit quantity in the invoice request.
+	One,
+}
+
 /// An `Offer` is a potentially long-lived proposal for payment of a good or service.
 ///
 /// An offer is a precursor to an [`InvoiceRequest`]. A merchant publishes an offer from which a
@@ -266,6 +288,11 @@ pub struct Offer {
 
 #[uniffi::export]
 impl Offer {
+	/// The quantity of items supported by the offer.
+	pub fn supported_quantity(&self) -> Quantity {
+		self.inner.supported_quantity()
+	}
+
 	/// Features pertaining to the offer.
 	pub fn offer_features(&self) -> Arc<OfferFeatures> {
 		Arc::new(self.inner.offer_features().clone().into())
@@ -608,6 +635,11 @@ pub struct Bolt12Invoice {
 
 #[uniffi::export]
 impl Bolt12Invoice {
+	/// The quantity supported by the originating offer, or `None` for a refund invoice.
+	pub fn supported_quantity(&self) -> Option<Quantity> {
+		self.inner.supported_quantity()
+	}
+
 	/// Features of the originating offer, or `None` for a refund invoice.
 	pub fn offer_features(&self) -> Option<Arc<OfferFeatures>> {
 		self.inner.offer_features().map(|features| Arc::new(features.clone().into()))
@@ -860,6 +892,11 @@ pub struct StaticInvoice {
 
 #[uniffi::export]
 impl StaticInvoice {
+	/// The quantity of items supported by the offer.
+	pub fn supported_quantity(&self) -> Quantity {
+		self.inner.supported_quantity()
+	}
+
 	/// Features pertaining to the originating offer.
 	pub fn offer_features(&self) -> Arc<OfferFeatures> {
 		Arc::new(self.inner.offer_features().clone().into())
@@ -3013,10 +3050,9 @@ pub struct CounterpartyForwardingInfo {
 
 #[cfg(test)]
 mod tests {
-	use std::num::NonZeroU64;
 	use std::time::{SystemTime, UNIX_EPOCH};
 
-	use lightning::offers::offer::{OfferBuilder, Quantity};
+	use lightning::offers::offer::{OfferBuilder, Quantity as LdkQuantity};
 	use lightning::offers::refund::RefundBuilder;
 
 	use super::*;
@@ -3133,7 +3169,7 @@ mod tests {
 			.issuer("Offer issuer".to_string())
 			.absolute_expiry(expiry)
 			.chain(Network::Bitcoin)
-			.supported_quantity(Quantity::Bounded(quantity))
+			.supported_quantity(LdkQuantity::Bounded(quantity))
 			.metadata(vec![
 				0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab,
 				0xcd, 0xef,
@@ -3207,6 +3243,7 @@ mod tests {
 				.description("Static invoice description".to_string())
 				.issuer("Static invoice issuer".to_string())
 				.amount_msats(1000)
+				.supported_quantity(LdkQuantity::Bounded(NonZeroU64::new(10).unwrap()))
 				.chain(Network::Regtest)
 				.absolute_expiry(
 					(SystemTime::now() + Duration::from_secs(3600))
@@ -3244,6 +3281,7 @@ mod tests {
 			assert_eq!(wrapped.offer_features().inner, *invoice.offer_features());
 			assert_eq!(wrapped.invoice_features().inner, *invoice.invoice_features());
 			assert_eq!(wrapped.offer_id(), invoice.offer_id());
+			assert_eq!(wrapped.supported_quantity(), invoice.supported_quantity());
 			assert_eq!(wrapped.invoice_description(), invoice.description().map(|v| v.to_string()));
 			assert_eq!(wrapped.issuer(), invoice.issuer().map(|v| v.to_string()));
 			assert_eq!(wrapped.amount(), invoice.amount().map(OfferAmount::from));
@@ -3438,6 +3476,32 @@ mod tests {
 		let invoice_str = wrapped_invoice.to_string();
 		let parsed_invoice: LdkBolt11Invoice = invoice_str.parse().unwrap();
 		assert_eq!(ldk_invoice.payment_hash(), parsed_invoice.payment_hash(),);
+	}
+
+	#[test]
+	fn test_offer_quantities() {
+		use uniffi::{Lift, Lower};
+
+		let (fixture, _) = create_test_offer();
+		assert!(<NonZeroU64 as Lift<crate::UniFfiTag>>::try_lift(0).is_err());
+		for quantity in [
+			LdkQuantity::One,
+			LdkQuantity::Unbounded,
+			LdkQuantity::Bounded(NonZeroU64::MIN),
+			LdkQuantity::Bounded(NonZeroU64::MAX),
+		] {
+			let offer = OfferBuilder::new(fixture.issuer_signing_pubkey().unwrap())
+				.supported_quantity(quantity)
+				.build()
+				.unwrap();
+			let wrapped = Offer::from_str(&offer.to_string()).unwrap();
+			let actual = wrapped.supported_quantity();
+			assert_eq!(actual, quantity);
+			assert_eq!(wrapped.expects_quantity(), quantity != LdkQuantity::One);
+			let lowered = <LdkQuantity as Lower<crate::UniFfiTag>>::lower(actual);
+			let lifted = <LdkQuantity as Lift<crate::UniFfiTag>>::try_lift(lowered).unwrap();
+			assert_eq!(lifted, quantity);
+		}
 	}
 
 	#[test]
@@ -3638,6 +3702,7 @@ mod tests {
 
 		assert!(ldk_invoice.is_for_refund());
 		assert_eq!(wrapped_invoice.offer_id(), None);
+		assert_eq!(wrapped_invoice.supported_quantity(), None);
 		assert_eq!(wrapped_invoice.payer_metadata(), ldk_invoice.payer_metadata());
 
 		assert_eq!(
@@ -3803,6 +3868,7 @@ mod tests {
 			.unwrap();
 		let wrapped = Bolt12Invoice::from_str(&hex_utils::to_string(&invoice.encode())).unwrap();
 		assert_eq!(wrapped.offer_id(), Some(offer.id()));
+		assert_eq!(wrapped.supported_quantity(), Some(LdkQuantity::One));
 		assert_eq!(wrapped.offer_features().unwrap().inner, *offer.offer_features());
 		assert_eq!(wrapped.invoice_request_features().inner, *request.invoice_request_features());
 		assert_eq!(wrapped.invoice_features().inner, *invoice.invoice_features());
