@@ -1754,7 +1754,10 @@ impl Bolt11Invoice {
 		self.inner.min_final_cltv_expiry_delta()
 	}
 
-	/// Returns the network for which the invoice was issued
+	/// Returns the network for which the invoice was issued.
+	///
+	/// BOLT11 uses the same currency for Testnet and Testnet4, so this returns [`Network::Testnet`]
+	/// for both. The invoice alone cannot distinguish between these networks.
 	pub fn network(&self) -> Network {
 		self.inner.network()
 	}
