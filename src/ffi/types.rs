@@ -343,17 +343,23 @@ impl Offer {
 		self.inner.expects_quantity()
 	}
 
-	/// Returns whether the given chain is supported by the offer.
-	pub fn supports_chain(&self, chain: Network) -> bool {
-		self.inner.supports_chain(chain.chain_hash())
+	/// Returns whether the given network is supported by the offer.
+	pub fn supports_network(&self, network: Network) -> bool {
+		self.inner.supports_chain(network.chain_hash())
 	}
 
-	/// The chains that may be used when paying a requested invoice (e.g., bitcoin mainnet).
+	/// The networks that may be used when paying a requested invoice (e.g., bitcoin mainnet).
 	///
 	/// Payments must be denominated in units of the minimal lightning-payable unit (e.g., msats)
-	/// for the selected chain.
-	pub fn chains(&self) -> Vec<Network> {
+	/// for the selected network. Unrecognized chain hashes are omitted.
+	/// See [`Self::chains`] for the raw hashes.
+	pub fn networks(&self) -> Vec<Network> {
 		self.inner.chains().into_iter().filter_map(Network::from_chain_hash).collect()
+	}
+
+	/// The chains that may be used when paying a requested invoice, as chain hashes.
+	pub fn chains(&self) -> Vec<Vec<u8>> {
+		self.inner.chains().iter().map(|chain| chain.to_bytes().to_vec()).collect()
 	}
 
 	/// Opaque bytes set by the originator.
@@ -559,14 +565,21 @@ impl Refund {
 		self.inner.payer_metadata().to_vec()
 	}
 
-	/// A chain that the refund is valid for.
-	pub fn chain(&self) -> Option<Network> {
+	/// The network that the refund is valid for.
+	///
+	/// Returns `None` if the chain hash is not recognized. See [`Self::chain`] for the raw hash.
+	pub fn network(&self) -> Option<Network> {
 		Network::try_from(self.inner.chain()).ok()
 	}
 
-	/// The amount to refund in msats (i.e., the minimum lightning-payable unit for [`chain`]).
+	/// The chain that the refund is valid for, as a chain hash.
+	pub fn chain(&self) -> Vec<u8> {
+		self.inner.chain().to_bytes().to_vec()
+	}
+
+	/// The amount to refund in msats (i.e., the minimum lightning-payable unit for [`network`]).
 	///
-	/// [`chain`]: Self::chain
+	/// [`network`]: Self::network
 	pub fn amount_msats(&self) -> u64 {
 		self.inner.amount_msats()
 	}
@@ -839,6 +852,13 @@ impl Bolt12Invoice {
 		self.inner.chain().to_bytes().to_vec()
 	}
 
+	/// Returns the network for which the invoice was issued.
+	///
+	/// Returns `None` if the chain hash is not recognized. See [`Self::chain`] for the raw hash.
+	pub fn network(&self) -> Option<Network> {
+		Network::from_chain_hash(self.inner.chain())
+	}
+
 	/// The chains that may be used when paying a requested invoice.
 	///
 	/// From [`Offer::chains`]; `None` if the invoice was created in response to a [`Refund`].
@@ -990,6 +1010,13 @@ impl StaticInvoice {
 	/// The chain that must be used when paying the invoice, as a chain hash.
 	pub fn chain(&self) -> Vec<u8> {
 		self.inner.chain().to_bytes().to_vec()
+	}
+
+	/// Returns the network for which the invoice was issued.
+	///
+	/// Returns `None` if the chain hash is not recognized. See [`Self::chain`] for the raw hash.
+	pub fn network(&self) -> Option<Network> {
+		Network::from_chain_hash(self.inner.chain())
 	}
 
 	/// A typically transient public key corresponding to the key used to sign the invoice.
@@ -3321,6 +3348,7 @@ mod tests {
 			);
 			assert!(!wrapped.is_offer_expired());
 			assert_eq!(wrapped.chain(), invoice.chain().to_bytes());
+			assert_eq!(wrapped.network(), Network::from_chain_hash(invoice.chain()));
 			assert_eq!(wrapped.signing_pubkey(), invoice.signing_pubkey());
 			assert_eq!(wrapped.issuer_signing_pubkey(), invoice.issuer_signing_pubkey());
 			assert_eq!(wrapped.fallback_addresses(), invoice.fallbacks());
@@ -3588,11 +3616,15 @@ mod tests {
 		assert_eq!(ldk_offer.expects_quantity(), wrapped_offer.expects_quantity());
 		assert_eq!(
 			ldk_offer.supports_chain(Network::Bitcoin.chain_hash()),
-			wrapped_offer.supports_chain(Network::Bitcoin)
+			wrapped_offer.supports_network(Network::Bitcoin)
 		);
 		assert_eq!(
 			ldk_offer.chains(),
-			wrapped_offer.chains().iter().map(|c| c.chain_hash()).collect::<Vec<_>>()
+			wrapped_offer.networks().iter().map(|c| c.chain_hash()).collect::<Vec<_>>()
+		);
+		assert_eq!(
+			wrapped_offer.chains(),
+			ldk_offer.chains().iter().map(|chain| chain.to_bytes().to_vec()).collect::<Vec<_>>()
 		);
 		match (ldk_offer.metadata(), wrapped_offer.metadata()) {
 			(Some(ldk_metadata), Some(wrapped_metadata)) => {
@@ -3638,6 +3670,21 @@ mod tests {
 				panic!("Wrapped offer had an issuer signing pubkey but LDK offer did not!");
 			},
 		}
+	}
+
+	#[test]
+	fn test_unrecognized_offer_and_refund_chains() {
+		// The offer lists Bitcoin followed by an unknown chain; the refund uses the unknown chain.
+		let offer = Offer::from_str("lno1qfqxlc5vp2m0rvmjcxn2y34wv0m5lyc7sdj7zksgn35dvxgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtzzq6muh550qsfva9fdes0ruph7ctk2s8aqq06r4jxj3msc448wzwy9s").unwrap();
+		assert_eq!(offer.networks(), vec![Network::Bitcoin]);
+		assert_eq!(
+			offer.chains(),
+			vec![Network::Bitcoin.chain_hash().to_bytes().to_vec(), vec![0; 32]]
+		);
+
+		let refund = Refund::from_str("lnr1qqqszzsq2qsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzjqgp7skppqdd7t628sgykwj5kuc837qmlv9m9gr7sq8ap6erfgacv26nhp8zzc").unwrap();
+		assert_eq!(refund.network(), None);
+		assert_eq!(refund.chain(), vec![0; 32]);
 	}
 
 	#[test]
@@ -3710,9 +3757,10 @@ mod tests {
 
 		assert_eq!(ldk_refund.payer_metadata().to_vec(), wrapped_refund.payer_metadata());
 		assert_eq!(ldk_refund.payer_signing_pubkey(), wrapped_refund.payer_signing_pubkey());
+		assert_eq!(wrapped_refund.chain(), ldk_refund.chain().to_bytes());
 
 		if let Ok(network) = Network::try_from(ldk_refund.chain()) {
-			assert_eq!(wrapped_refund.chain(), Some(network));
+			assert_eq!(wrapped_refund.network(), Some(network));
 		}
 
 		assert_eq!(ldk_refund.payer_note().map(|p| p.to_string()), wrapped_refund.payer_note());
@@ -3836,6 +3884,7 @@ mod tests {
 		assert_eq!(ldk_invoice.quantity(), wrapped_invoice.quantity());
 
 		assert_eq!(ldk_invoice.chain().to_bytes().to_vec(), wrapped_invoice.chain());
+		assert_eq!(Network::from_chain_hash(ldk_invoice.chain()), wrapped_invoice.network());
 
 		match (ldk_invoice.offer_chains(), wrapped_invoice.offer_chains()) {
 			(Some(ldk_chains), Some(wrapped_chains)) => {
