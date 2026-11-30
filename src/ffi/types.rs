@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use bip39::Mnemonic as Bip39Mnemonic;
 pub use bip39::WordCount;
+use bitcoin::constants::ChainHash;
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
 use bitcoin::secp256k1::PublicKey;
@@ -344,17 +345,23 @@ impl Offer {
 		self.inner.expects_quantity()
 	}
 
-	/// Returns whether the given chain is supported by the offer.
-	pub fn supports_chain(&self, chain: Network) -> bool {
-		self.inner.supports_chain(chain.chain_hash())
+	/// Returns whether the given network is supported by the offer.
+	pub fn supports_network(&self, network: Network) -> bool {
+		self.inner.supports_chain(network.chain_hash())
 	}
 
-	/// The chains that may be used when paying a requested invoice (e.g., bitcoin mainnet).
+	/// The networks that may be used when paying a requested invoice (e.g., bitcoin mainnet).
 	///
 	/// Payments must be denominated in units of the minimal lightning-payable unit (e.g., msats)
-	/// for the selected chain.
-	pub fn chains(&self) -> Vec<Network> {
+	/// for the selected network. Unrecognized chain hashes are omitted.
+	/// See [`Self::chains`] for all chain hashes.
+	pub fn networks(&self) -> Vec<Network> {
 		self.inner.chains().into_iter().filter_map(Network::from_chain_hash).collect()
+	}
+
+	/// The chains that may be used when paying a requested invoice.
+	pub fn chains(&self) -> Vec<ChainHash> {
+		self.inner.chains()
 	}
 
 	/// Opaque bytes set by the originator.
@@ -560,14 +567,21 @@ impl Refund {
 		self.inner.payer_metadata().to_vec()
 	}
 
-	/// A chain that the refund is valid for.
-	pub fn chain(&self) -> Option<Network> {
+	/// The network that the refund is valid for.
+	///
+	/// Returns `None` if the chain hash is not recognized. See [`Self::chain`] for its hash.
+	pub fn network(&self) -> Option<Network> {
 		Network::try_from(self.inner.chain()).ok()
 	}
 
-	/// The amount to refund in msats (i.e., the minimum lightning-payable unit for [`chain`]).
+	/// The chain that the refund is valid for.
+	pub fn chain(&self) -> ChainHash {
+		self.inner.chain()
+	}
+
+	/// The amount to refund in msats (i.e., the minimum lightning-payable unit for [`network`]).
 	///
-	/// [`chain`]: Self::chain
+	/// [`network`]: Self::network
 	pub fn amount_msats(&self) -> u64 {
 		self.inner.amount_msats()
 	}
@@ -836,8 +850,15 @@ impl Bolt12Invoice {
 	/// [`offer_chains`]: lightning::offers::invoice::Bolt12Invoice::offer_chains
 	/// [`InvoiceRequest::chain`]: lightning::offers::invoice_request::InvoiceRequest::chain
 	/// [`Refund::chain`]: lightning::offers::refund::Refund::chain
-	pub fn chain(&self) -> Vec<u8> {
-		self.inner.chain().to_bytes().to_vec()
+	pub fn chain(&self) -> ChainHash {
+		self.inner.chain()
+	}
+
+	/// Returns the network for which the invoice was issued.
+	///
+	/// Returns `None` if the chain hash is not recognized. See [`Self::chain`] for its hash.
+	pub fn network(&self) -> Option<Network> {
+		Network::from_chain_hash(self.inner.chain())
 	}
 
 	/// The chains that may be used when paying a requested invoice.
@@ -846,10 +867,8 @@ impl Bolt12Invoice {
 	///
 	/// [`Offer::chains`]: lightning::offers::offer::Offer::chains
 	/// [`Refund`]: lightning::offers::refund::Refund
-	pub fn offer_chains(&self) -> Option<Vec<Vec<u8>>> {
-		self.inner
-			.offer_chains()
-			.map(|chains| chains.iter().map(|chain| chain.to_bytes().to_vec()).collect())
+	pub fn offer_chains(&self) -> Option<Vec<ChainHash>> {
+		self.inner.offer_chains()
 	}
 
 	/// Fallback addresses for paying the invoice on-chain, in order of most-preferred to
@@ -988,9 +1007,16 @@ impl StaticInvoice {
 		self.inner.is_offer_expired()
 	}
 
-	/// The chain that must be used when paying the invoice, as a chain hash.
-	pub fn chain(&self) -> Vec<u8> {
-		self.inner.chain().to_bytes().to_vec()
+	/// The chain that must be used when paying the invoice.
+	pub fn chain(&self) -> ChainHash {
+		self.inner.chain()
+	}
+
+	/// Returns the network for which the invoice was issued.
+	///
+	/// Returns `None` if the chain hash is not recognized. See [`Self::chain`] for its hash.
+	pub fn network(&self) -> Option<Network> {
+		Network::from_chain_hash(self.inner.chain())
 	}
 
 	/// A typically transient public key corresponding to the key used to sign the invoice.
@@ -1374,6 +1400,16 @@ uniffi::custom_type!(Txid, String, {
 	remote,
 	try_lift: |val| {
 		Ok(Txid::from_str(&val)?)
+	},
+	lower: |obj| {
+		obj.to_string()
+	},
+});
+
+uniffi::custom_type!(ChainHash, String, {
+	remote,
+	try_lift: |val| {
+		Ok(ChainHash::from_str(&val)?)
 	},
 	lower: |obj| {
 		obj.to_string()
@@ -3317,7 +3353,8 @@ mod tests {
 				invoice.absolute_expiry().map(|v| v.as_secs())
 			);
 			assert!(!wrapped.is_offer_expired());
-			assert_eq!(wrapped.chain(), invoice.chain().to_bytes());
+			assert_eq!(wrapped.chain(), invoice.chain());
+			assert_eq!(wrapped.network(), Network::from_chain_hash(invoice.chain()));
 			assert_eq!(wrapped.signing_pubkey(), invoice.signing_pubkey());
 			assert_eq!(wrapped.issuer_signing_pubkey(), invoice.issuer_signing_pubkey());
 			assert_eq!(wrapped.fallback_addresses(), invoice.fallbacks());
@@ -3583,12 +3620,13 @@ mod tests {
 		assert_eq!(ldk_offer.expects_quantity(), wrapped_offer.expects_quantity());
 		assert_eq!(
 			ldk_offer.supports_chain(Network::Bitcoin.chain_hash()),
-			wrapped_offer.supports_chain(Network::Bitcoin)
+			wrapped_offer.supports_network(Network::Bitcoin)
 		);
 		assert_eq!(
 			ldk_offer.chains(),
-			wrapped_offer.chains().iter().map(|c| c.chain_hash()).collect::<Vec<_>>()
+			wrapped_offer.networks().iter().map(|c| c.chain_hash()).collect::<Vec<_>>()
 		);
+		assert_eq!(wrapped_offer.chains(), ldk_offer.chains());
 		match (ldk_offer.metadata(), wrapped_offer.metadata()) {
 			(Some(ldk_metadata), Some(wrapped_metadata)) => {
 				assert_eq!(ldk_metadata.clone(), wrapped_metadata);
@@ -3633,6 +3671,36 @@ mod tests {
 				panic!("Wrapped offer had an issuer signing pubkey but LDK offer did not!");
 			},
 		}
+	}
+
+	#[test]
+	fn chain_hash_roundtrips_as_wire_order_hex() {
+		use uniffi::{Lift, Lower};
+
+		let bitcoin_hex = "6fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000";
+		let lowered = <ChainHash as Lower<crate::UniFfiTag>>::lower(ChainHash::BITCOIN);
+		assert_eq!(<String as Lift<crate::UniFfiTag>>::try_lift(lowered).unwrap(), bitcoin_hex);
+
+		let encoded = <String as Lower<crate::UniFfiTag>>::lower(bitcoin_hex.to_owned());
+		assert_eq!(
+			<ChainHash as Lift<crate::UniFfiTag>>::try_lift(encoded).unwrap(),
+			ChainHash::BITCOIN
+		);
+
+		let short_hash = <String as Lower<crate::UniFfiTag>>::lower("00".to_owned());
+		assert!(<ChainHash as Lift<crate::UniFfiTag>>::try_lift(short_hash).is_err());
+	}
+
+	#[test]
+	fn test_unrecognized_offer_and_refund_chains() {
+		// The offer lists Bitcoin followed by an unknown chain; the refund uses the unknown chain.
+		let offer = Offer::from_str("lno1qfqxlc5vp2m0rvmjcxn2y34wv0m5lyc7sdj7zksgn35dvxgqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqtzzq6muh550qsfva9fdes0ruph7ctk2s8aqq06r4jxj3msc448wzwy9s").unwrap();
+		assert_eq!(offer.networks(), vec![Network::Bitcoin]);
+		assert_eq!(offer.chains(), vec![ChainHash::BITCOIN, ChainHash::from([0; 32])]);
+
+		let refund = Refund::from_str("lnr1qqqszzsq2qsqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzjqgp7skppqdd7t628sgykwj5kuc837qmlv9m9gr7sq8ap6erfgacv26nhp8zzc").unwrap();
+		assert_eq!(refund.network(), None);
+		assert_eq!(refund.chain(), ChainHash::from([0; 32]));
 	}
 
 	#[test]
@@ -3705,9 +3773,10 @@ mod tests {
 
 		assert_eq!(ldk_refund.payer_metadata().to_vec(), wrapped_refund.payer_metadata());
 		assert_eq!(ldk_refund.payer_signing_pubkey(), wrapped_refund.payer_signing_pubkey());
+		assert_eq!(wrapped_refund.chain(), ldk_refund.chain());
 
 		if let Ok(network) = Network::try_from(ldk_refund.chain()) {
-			assert_eq!(wrapped_refund.chain(), Some(network));
+			assert_eq!(wrapped_refund.network(), Some(network));
 		}
 
 		assert_eq!(ldk_refund.payer_note().map(|p| p.to_string()), wrapped_refund.payer_note());
@@ -3830,25 +3899,10 @@ mod tests {
 
 		assert_eq!(ldk_invoice.quantity(), wrapped_invoice.quantity());
 
-		assert_eq!(ldk_invoice.chain().to_bytes().to_vec(), wrapped_invoice.chain());
+		assert_eq!(ldk_invoice.chain(), wrapped_invoice.chain());
+		assert_eq!(Network::from_chain_hash(ldk_invoice.chain()), wrapped_invoice.network());
 
-		match (ldk_invoice.offer_chains(), wrapped_invoice.offer_chains()) {
-			(Some(ldk_chains), Some(wrapped_chains)) => {
-				assert_eq!(ldk_chains.len(), wrapped_chains.len());
-				for (i, ldk_chain) in ldk_chains.iter().enumerate() {
-					assert_eq!(ldk_chain.to_bytes().to_vec(), wrapped_chains[i]);
-				}
-			},
-			(None, None) => {
-				// Both fields are missing which is expected behaviour when converting
-			},
-			(Some(_), None) => {
-				panic!("LDK invoice had offer chains but wrapped invoice did not!");
-			},
-			(None, Some(_)) => {
-				panic!("Wrapped invoice had offer chains but LDK invoice did not!");
-			},
-		}
+		assert_eq!(wrapped_invoice.offer_chains(), ldk_invoice.offer_chains());
 
 		let ldk_fallbacks = ldk_invoice.fallbacks();
 		let wrapped_fallbacks = wrapped_invoice.fallback_addresses();
@@ -3902,6 +3956,7 @@ mod tests {
 			})
 			.unwrap();
 		let wrapped = Bolt12Invoice::from_str(&hex_utils::to_string(&invoice.encode())).unwrap();
+		assert_eq!(wrapped.offer_chains(), Some(vec![ChainHash::BITCOIN]));
 		assert_eq!(wrapped.offer_id(), Some(offer.id()));
 		assert!(wrapped.is_for_offer());
 		assert!(!wrapped.is_for_refund());
