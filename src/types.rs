@@ -44,8 +44,9 @@ use crate::ffi::maybe_wrap;
 use crate::liquidity::client::lsps2::router::LSPS2Router;
 use crate::logger::Logger;
 use crate::message_handler::NodeCustomMessageHandler;
-use crate::payment::NodeOffersMessageHandler;
-use crate::payment::{ChannelPairForwardingStats, ForwardedPaymentDetails, PaymentDetails};
+use crate::payment::{
+	ChannelPairForwardingStats, ForwardedPaymentDetails, NodeOffersMessageHandler, PaymentDetails,
+};
 use crate::runtime::RuntimeSpawner;
 use crate::wallet::payment_tracker::TrackedOnchainPayment;
 use crate::wallet::provenance::ChannelTxFacts;
