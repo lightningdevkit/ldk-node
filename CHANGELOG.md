@@ -99,7 +99,8 @@
 ## Bug Fixes and Improvements
 - New Bitcoin Core RPC/REST wallets default to a checkpoint 10 blocks behind the chain tip
   (or genesis on shorter chains), allowing reorgs within that window to be replayed. This adds
-  up to 10 blocks of initial scanning. Explicit rescan heights and existing wallets are unchanged.
+  up to 10 blocks of initial scanning. Explicit rescan heights scan at least this window as well
+  as all requested history. Existing wallets are unchanged.
 - `Node::bump_channel_funding_fee` can now fee-bump a splice made with
   `Node::splice_in_with_all` without spending the anchor reserve or failing for lack of a change
   output. The splice now spends the wallet's confirmed UTXOs in full, so a bump is paid by adding

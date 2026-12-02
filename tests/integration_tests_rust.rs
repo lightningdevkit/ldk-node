@@ -2808,13 +2808,13 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// 4. Send funds to both addresses and confirm both transactions in the same block.
 	// 5. Restart a fresh node with just the seed and no rescan height. Its default scan window
 	//    includes the funding block, so the node must see the funds.
-	// 6. Restart with the original birthday as `wallet_rescan_from_height` and confirm both
-	//    transactions are found, preserving the previous test case.
+	// 6. Move the funds outside the default window, restart with the original birthday as
+	//    `wallet_rescan_from_height`, and confirm both transactions are found.
 	// 7. Restart again with the funding block itself as `wallet_rescan_from_height` and confirm
 	//    both transactions are found, proving that the configured height is inclusive.
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// We specifically exercise the bitcoind RPC backend because that's where
-	// `rescan_from_height` is honored precisely (via `get_block_hash_by_height`).
+	// `rescan_from_height` selects a checkpoint via `get_block_hash_by_height`.
 	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
 
 	// Mine the initial 101 blocks so bitcoind's wallet can fund our later sends.
@@ -2881,6 +2881,10 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	);
 	default_node.stop().unwrap();
 	drop(default_node);
+
+	// Put the funding block at the default checkpoint, outside the default scan window.
+	// Finding these payments must now depend on the explicit, inclusive rescan height.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 10).await;
 
 	// Step 6: recover from the original wallet birthday, retaining the previous test's case where
 	// both transactions are found 11 blocks after the configured rescan height.
@@ -2955,29 +2959,31 @@ async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
 	// A fresh node pointed at an unreachable bitcoind RPC endpoint must not silently
 	// fall back to genesis as the wallet birthday. The build must abort cleanly so the
 	// misconfiguration surfaces immediately.
-	let config = random_config();
-	let entropy = config.node_entropy;
+	for rescan_height in [None, Some(0), Some(100)] {
+		let config = random_config();
+		let entropy = config.node_entropy;
 
-	setup_builder!(builder, config.node_config);
-	// Pick a localhost port that is extremely unlikely to be bound. The kernel will
-	// refuse the connection immediately so the test does not have to wait for the
-	// chain-polling timeout.
-	let unreachable_port: u16 = 1;
-	builder.set_chain_source_bitcoind_rpc(
-		"127.0.0.1".to_string(),
-		unreachable_port,
-		"user".to_string(),
-		"password".to_string(),
-		None,
-	);
+		setup_builder!(builder, config.node_config);
+		// Pick a localhost port that is extremely unlikely to be bound. The kernel will
+		// refuse the connection immediately so the test does not have to wait for the
+		// chain-polling timeout.
+		let unreachable_port: u16 = 1;
+		builder.set_chain_source_bitcoind_rpc(
+			"127.0.0.1".to_string(),
+			unreachable_port,
+			"user".to_string(),
+			"password".to_string(),
+			rescan_height,
+		);
 
-	let res = builder.build(entropy.into());
-	match res {
-		Err(BuildError::ChainTipFetchFailed) => {},
-		other => panic!(
-			"expected BuildError::ChainTipFetchFailed on fresh node with unreachable bitcoind, got {:?}",
-			other.map(|_| "Ok(_)")
-		),
+		let res = builder.build(entropy.into());
+		match res {
+			Err(BuildError::ChainTipFetchFailed) => {},
+			other => panic!(
+				"expected BuildError::ChainTipFetchFailed on fresh node with unreachable bitcoind, got {:?}",
+				other.map(|_| "Ok(_)")
+			),
+		}
 	}
 }
 
@@ -10304,7 +10310,9 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_birthday_margin_survives_reorg() {
 	for use_rest in [false, true] {
-		for start_before_reorg in [false, true] {
+		for (start_before_reorg, rescan_height) in
+			[(false, None), (true, None), (false, Some(60)), (true, Some(60))]
+		{
 			let mut core_config = corepc_node::Conf::default();
 			core_config.network = "regtest";
 			core_config.args.push("-rest");
@@ -10319,7 +10327,7 @@ async fn wallet_birthday_margin_survives_reorg() {
 			} else {
 				TestChainSource::BitcoindRpcSync(&bitcoind)
 			};
-			let config = random_config();
+			let mut config = random_config();
 			setup_builder!(builder, config.node_config);
 			configure_chain_source(&chain_source, &mut builder, &config);
 
@@ -10334,6 +10342,9 @@ async fn wallet_birthday_margin_survives_reorg() {
 			bitcoind.client.generate_to_address(1, &old_address).unwrap();
 			let old_blocks = bitcoind.client.generate_to_address(1, &old_address).unwrap();
 			bitcoind.client.generate_to_address(9, &mining_address).unwrap();
+			// Even an explicit rescan from the tip must retain the 10-block margin.
+			config.wallet_rescan_from_height = rescan_height;
+			configure_chain_source(&chain_source, &mut builder, &config);
 			let store = NamespaceWriteFailingStore::new_for_key("bdk_wallet", "local_chain");
 			let build_node =
 				|| builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
@@ -10388,7 +10399,7 @@ async fn wallet_birthday_margin_handles_short_chains() {
 			} else {
 				TestChainSource::BitcoindRpcSync(&bitcoind)
 			};
-			let config = random_config();
+			let mut config = random_config();
 			setup_builder!(builder, config.node_config);
 			configure_chain_source(&chain_source, &mut builder, &config);
 			let helper =
@@ -10402,17 +10413,26 @@ async fn wallet_birthday_margin_handles_short_chains() {
 				let mining_address = bitcoind.client.new_address().unwrap();
 				bitcoind.client.generate_to_address(height - 1, &mining_address).unwrap();
 			}
-			let node =
-				builder.build_with_store(config.node_entropy.into(), InMemoryStore::new()).unwrap();
-			node.start().unwrap();
-			node.sync_wallets().unwrap();
-			let expected = if height > 0 && height <= 10 { 50 * 100_000_000 } else { 0 };
-			assert_eq!(
-				node.list_balances().total_onchain_balance_sats,
-				expected,
-				"REST={use_rest}, tip={height}"
-			);
-			node.stop().unwrap();
+			for rescan_height in [None, Some(height as u32), Some(0)] {
+				config.wallet_rescan_from_height = rescan_height;
+				configure_chain_source(&chain_source, &mut builder, &config);
+				let node = builder
+					.build_with_store(config.node_entropy.into(), InMemoryStore::new())
+					.unwrap();
+				node.start().unwrap();
+				node.sync_wallets().unwrap();
+				let expected = if height > 0 && (height <= 10 || rescan_height == Some(0)) {
+					50 * 100_000_000
+				} else {
+					0
+				};
+				assert_eq!(
+					node.list_balances().total_onchain_balance_sats,
+					expected,
+					"REST={use_rest}, tip={height}, rescan={rescan_height:?}"
+				);
+				node.stop().unwrap();
+			}
 		}
 	}
 }
