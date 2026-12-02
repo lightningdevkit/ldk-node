@@ -8,7 +8,10 @@
 mod common;
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use bitcoin::address::NetworkUnchecked;
@@ -35,6 +38,7 @@ use ldk_node::{Builder, DynStore, Event, NodeError};
 use lightning::ln::channelmanager::PaymentId;
 use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
+use lightning::util::persist::{KVStore, KVStoreSync};
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use log::LevelFilter;
@@ -2449,4 +2453,156 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 			.confirmations,
 		Some(6)
 	);
+}
+
+/// A store counting the writes attempted for a single key.
+struct WriteCountingStore {
+	inner: TestSyncStore,
+	primary_namespace: &'static str,
+	key: &'static str,
+	write_attempts: AtomicUsize,
+}
+
+impl WriteCountingStore {
+	fn new(inner: TestSyncStore, primary_namespace: &'static str, key: &'static str) -> Self {
+		Self { inner, primary_namespace, key, write_attempts: AtomicUsize::new(0) }
+	}
+
+	fn count_write(&self, primary_namespace: &str, key: &str) {
+		if primary_namespace == self.primary_namespace && key == self.key {
+			self.write_attempts.fetch_add(1, Ordering::AcqRel);
+		}
+	}
+}
+
+impl KVStore for WriteCountingStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, lightning::io::Error>> + Send>> {
+		KVStore::read(&self.inner, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send>> {
+		self.count_write(primary_namespace, key);
+		KVStore::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> Pin<Box<dyn Future<Output = Result<(), lightning::io::Error>> + Send>> {
+		KVStore::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> Pin<Box<dyn Future<Output = Result<Vec<String>, lightning::io::Error>> + Send>> {
+		KVStore::list(&self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+impl KVStoreSync for WriteCountingStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> lightning::io::Result<Vec<u8>> {
+		KVStoreSync::read(&self.inner, primary_namespace, secondary_namespace, key)
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> lightning::io::Result<()> {
+		self.count_write(primary_namespace, key);
+		KVStoreSync::write(&self.inner, primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> lightning::io::Result<()> {
+		KVStoreSync::remove(&self.inner, primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> lightning::io::Result<Vec<String>> {
+		KVStoreSync::list(&self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_birthday_survives_restart_before_first_sync() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	let seed_bytes = vec![42u8; 64];
+
+	// Learn one of the wallet's addresses via a throwaway node sharing the seed.
+	let helper_node = setup_node(&chain_source, random_config(true), Some(seed_bytes.clone()));
+	let addr = helper_node.onchain_payment().new_address().unwrap();
+	helper_node.stop().unwrap();
+
+	// Pay to the address before the nodes under test are first built, i.e., before their
+	// birthday.
+	let premine_amount_sat = 100_000;
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![addr],
+		Amount::from_sat(premine_amount_sat),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+
+	for use_rest_sync in [false, true] {
+		let config = random_config(true);
+		let store = Arc::new(WriteCountingStore::new(
+			TestSyncStore::new(config.node_config.storage_dir_path.clone().into()),
+			"bdk_wallet",
+			"local_chain",
+		));
+		let build_node = || {
+			setup_builder!(builder, config.node_config);
+			let host = bitcoind.params.rpc_socket.ip().to_string();
+			let port = bitcoind.params.rpc_socket.port();
+			let values = bitcoind.params.get_cookie_values().unwrap().unwrap();
+			if use_rest_sync {
+				builder.set_chain_source_bitcoind_rest(
+					host.clone(),
+					port,
+					host,
+					port,
+					values.user,
+					values.password,
+				);
+			} else {
+				builder.set_chain_source_bitcoind_rpc(host, port, values.user, values.password);
+			}
+			#[cfg(feature = "uniffi")]
+			builder.set_entropy_seed_bytes(seed_bytes.clone()).unwrap();
+			#[cfg(not(feature = "uniffi"))]
+			{
+				let mut bytes = [0u8; 64];
+				bytes.copy_from_slice(&seed_bytes);
+				builder.set_entropy_seed_bytes(bytes);
+			}
+			let kv_store: Arc<DynStore> = store.clone();
+			builder.build_with_store(kv_store).unwrap()
+		};
+
+		// Build the node for the first time, but drop it before it ever syncs. Its birthday
+		// must be part of the first write of the wallet's chain state, as a wallet persisted
+		// without it would reload at genesis.
+		drop(build_node());
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+
+		generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+
+		let node = build_node();
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+		node.start().unwrap();
+		node.sync_wallets().unwrap();
+
+		// A wallet that kept its birthday doesn't see the earlier payment.
+		assert_eq!(node.list_balances().total_onchain_balance_sats, 0);
+		node.stop().unwrap();
+	}
 }
