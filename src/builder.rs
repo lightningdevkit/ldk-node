@@ -456,7 +456,9 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
 	///
 	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
 	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
@@ -488,7 +490,9 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
 	///
 	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
 	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
@@ -1136,7 +1140,9 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
 	///
 	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
 	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
@@ -1165,7 +1171,9 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
 	///
 	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
 	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
@@ -1868,6 +1876,7 @@ fn build_with_store_internal(
 			// if we are creating a new wallet but failed to learn the current chain tip from
 			// a Bitcoin Core RPC/REST backend, we'd otherwise persist fresh wallet state
 			// pinned at height 0 and force a full-history rescan once the backend comes back.
+			// Explicit rescan heights also need the tip to enforce the birthday margin.
 			// Abort cleanly instead so the misconfiguration surfaces on the first startup.
 			// Esplora/Electrum backends currently never return a tip at build time, so they
 			// retain their existing behavior.
@@ -1877,7 +1886,7 @@ fn build_with_store_internal(
 			#[cfg(not(feature = "chain-bitcoind"))]
 			let uses_bitcoind = false;
 
-			if wallet_rescan_from_height.is_none() && chain_tip_opt.is_none() && uses_bitcoind {
+			if chain_tip_opt.is_none() && uses_bitcoind {
 				log_error!(
 					logger,
 					"Failed to determine chain tip on first startup. Aborting to avoid pinning the wallet birthday to genesis."
@@ -1896,7 +1905,8 @@ fn build_with_store_internal(
 				})?;
 
 			// Default to a checkpoint behind the tip so a reorg does not immediately invalidate
-			// the wallet's sparse birthday checkpoint. An explicit rescan height remains inclusive.
+			// the wallet's sparse birthday checkpoint. Scan at least the requested history and
+			// at least the birthday margin, even when an explicit rescan height is supplied.
 			let checkpoint_height = if let Some(chain_tip) = chain_tip_opt {
 				let mut height = chain_tip.height.saturating_sub(WALLET_BIRTHDAY_BLOCK_BUFFER);
 				if let Some(rescan_height) = wallet_rescan_from_height {
@@ -1910,11 +1920,11 @@ fn build_with_store_internal(
 						return Err(BuildError::WalletRescanHeightTooHigh);
 					}
 					// Synchronization connects blocks strictly above the checkpoint.
-					height = rescan_height.saturating_sub(1);
+					height = height.min(rescan_height.saturating_sub(1));
 				}
 				Some(height)
 			} else {
-				wallet_rescan_from_height.map(|height| height.saturating_sub(1))
+				None
 			};
 			let checkpoint_block: Option<BlockLocator> = match checkpoint_height {
 				None => None,

@@ -2992,29 +2992,31 @@ async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
 	// A fresh node pointed at an unreachable bitcoind RPC endpoint must not silently
 	// fall back to genesis as the wallet birthday. The build must abort cleanly so the
 	// misconfiguration surfaces immediately.
-	let config = random_config();
-	let entropy = config.node_entropy;
+	for rescan_height in [None, Some(0), Some(100)] {
+		let config = random_config();
+		let entropy = config.node_entropy;
 
-	setup_builder!(builder, config.node_config);
-	// Pick a localhost port that is extremely unlikely to be bound. The kernel will
-	// refuse the connection immediately so the test does not have to wait for the
-	// chain-polling timeout.
-	let unreachable_port: u16 = 1;
-	builder.set_chain_source_bitcoind_rpc(
-		"127.0.0.1".to_string(),
-		unreachable_port,
-		"user".to_string(),
-		"password".to_string(),
-		None,
-	);
+		setup_builder!(builder, config.node_config);
+		// Pick a localhost port that is extremely unlikely to be bound. The kernel will
+		// refuse the connection immediately so the test does not have to wait for the
+		// chain-polling timeout.
+		let unreachable_port: u16 = 1;
+		builder.set_chain_source_bitcoind_rpc(
+			"127.0.0.1".to_string(),
+			unreachable_port,
+			"user".to_string(),
+			"password".to_string(),
+			rescan_height,
+		);
 
-	let res = builder.build(entropy.into());
-	match res {
-		Err(BuildError::ChainTipFetchFailed) => {},
-		other => panic!(
-			"expected BuildError::ChainTipFetchFailed on fresh node with unreachable bitcoind, got {:?}",
-			other.map(|_| "Ok(_)")
-		),
+		let res = builder.build(entropy.into());
+		match res {
+			Err(BuildError::ChainTipFetchFailed) => {},
+			other => panic!(
+				"expected BuildError::ChainTipFetchFailed on fresh node with unreachable bitcoind, got {:?}",
+				other.map(|_| "Ok(_)")
+			),
+		}
 	}
 }
 
@@ -10342,8 +10344,11 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_birthday_margin_survives_reorg() {
 	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	let tip_height = (50 + birthday_margin) as u32;
 	for use_rest in [false, true] {
-		for (start_before_reorg, rescan_height) in [(false, None), (true, None)] {
+		for (start_before_reorg, rescan_height) in
+			[(false, None), (true, None), (false, Some(tip_height)), (true, Some(tip_height))]
+		{
 			let mut core_config = corepc_node::Conf::default();
 			core_config.network = "regtest";
 			core_config.args.push("-rest");
@@ -10373,6 +10378,7 @@ async fn wallet_birthday_margin_survives_reorg() {
 			bitcoind.client.generate_to_address(1, &old_address).unwrap();
 			let old_blocks = bitcoind.client.generate_to_address(1, &old_address).unwrap();
 			bitcoind.client.generate_to_address(birthday_margin - 1, &mining_address).unwrap();
+			// Even an explicit rescan from the tip must retain the birthday margin.
 			config.wallet_rescan_from_height = rescan_height;
 			configure_chain_source(&chain_source, &mut builder, &config);
 			let store = NamespaceWriteFailingStore::new_for_key("bdk_wallet", "local_chain");
@@ -10470,7 +10476,7 @@ async fn wallet_birthday_margin_handles_short_chains() {
 				let mining_address = bitcoind.client.new_address().unwrap();
 				bitcoind.client.generate_to_address(height - 1, &mining_address).unwrap();
 			}
-			for rescan_height in [None, Some(0)] {
+			for rescan_height in [None, Some(height as u32), Some(0)] {
 				config.wallet_rescan_from_height = rescan_height;
 				configure_chain_source(&chain_source, &mut builder, &config);
 				let node = builder
