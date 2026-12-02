@@ -121,6 +121,8 @@ use crate::{Node, NodeMetrics, PersistedNodeMetrics};
 
 const LSPS_HARDENED_CHILD_INDEX: u32 = 577;
 const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
+// Keep the initial sparse checkpoint behind the tip so reorgs within this window can be replayed.
+const WALLET_BIRTHDAY_BLOCK_BUFFER: u32 = 10;
 
 #[derive(Debug, Clone)]
 enum ChainDataSourceConfig {
@@ -453,7 +455,7 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains.
 	#[cfg(feature = "chain-bitcoind")]
 	pub fn set_chain_source_bitcoind_rpc(
 		&mut self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
@@ -482,7 +484,7 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains.
 	#[cfg(feature = "chain-bitcoind")]
 	pub fn set_chain_source_bitcoind_rest(
 		&mut self, rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16,
@@ -1127,7 +1129,7 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains.
 	pub fn set_chain_source_bitcoind_rpc(
 		&self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
 		wallet_rescan_from_height: Option<u32>,
@@ -1153,7 +1155,7 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains.
 	pub fn set_chain_source_bitcoind_rest(
 		&self, rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16,
 		rpc_user: String, rpc_password: String, wallet_rescan_from_height: Option<u32>,
@@ -1880,12 +1882,12 @@ fn build_with_store_internal(
 					BuildError::WalletSetupFailed
 				})?;
 
-			// Decide which block (if any) to insert as the initial BDK checkpoint. If the
-			// bitcoind config provides a wallet rescan height, use the preceding block as the
-			// checkpoint so synchronization includes the requested height. Otherwise, use the
-			// current chain tip to avoid any rescan.
-			let checkpoint_block = match wallet_rescan_from_height {
-				None => chain_tip_opt,
+			// Default to a checkpoint behind the tip so a reorg does not immediately invalidate
+			// the wallet's sparse birthday checkpoint. An explicit rescan height remains inclusive.
+			let checkpoint_height = match wallet_rescan_from_height {
+				None => {
+					chain_tip_opt.map(|tip| tip.height.saturating_sub(WALLET_BIRTHDAY_BLOCK_BUFFER))
+				},
 				#[cfg(feature = "chain-bitcoind")]
 				Some(height) => {
 					if let Some(chain_tip) = chain_tip_opt {
@@ -1899,41 +1901,44 @@ fn build_with_store_internal(
 							return Err(BuildError::WalletRescanHeightTooHigh);
 						}
 					}
-					// `synchronize_listeners` connects blocks strictly above each listener's
-					// checkpoint. The genesis block is already BDK's initial checkpoint, so
-					// saturating subtraction also handles a requested height of zero.
-					let checkpoint_height = height.saturating_sub(1);
-
-					let utxo_source = chain_source.as_utxo_source().ok_or_else(|| {
-						log_error!(
-							logger,
-							"Wallet rescan height requested but the chain source does not support block-by-height lookups.",
-						);
-						BuildError::WalletSetupFailed
-					})?;
-					let hash_res = runtime.block_on(async {
-						lightning_block_sync::gossip::UtxoSource::get_block_hash_by_height(
-							&utxo_source,
-							checkpoint_height,
-						)
-						.await
-					});
-					match hash_res {
-						Ok(hash) => Some(BlockLocator::new(hash, checkpoint_height)),
-						Err(e) => {
-							log_error!(
-								logger,
-								"Failed to resolve checkpoint block hash at height {} for wallet rescan from height {}: {:?}",
-								checkpoint_height,
-								height,
-								e,
-							);
-							return Err(BuildError::WalletSetupFailed);
-						},
-					}
+					// Synchronization connects blocks strictly above the checkpoint.
+					Some(height.saturating_sub(1))
 				},
 				#[cfg(not(feature = "chain-bitcoind"))]
 				Some(_) => unreachable!("wallet rescans require the chain-bitcoind feature"),
+			};
+			let checkpoint_block: Option<BlockLocator> = match checkpoint_height {
+				None => None,
+				#[cfg(feature = "chain-bitcoind")]
+				Some(height) => {
+					let utxo_source = chain_source.as_utxo_source().ok_or_else(|| {
+						log_error!(
+							logger,
+							"Wallet checkpoint requested but the chain source does not support block-by-height lookups."
+						);
+						BuildError::WalletSetupFailed
+					})?;
+					let hash = runtime
+						.block_on(async {
+							lightning_block_sync::gossip::UtxoSource::get_block_hash_by_height(
+								&utxo_source,
+								height,
+							)
+							.await
+						})
+						.map_err(|e| {
+							log_error!(
+								logger,
+								"Failed to resolve wallet checkpoint block hash at height {}: {:?}",
+								height,
+								e
+							);
+							BuildError::WalletSetupFailed
+						})?;
+					Some(BlockLocator::new(hash, height))
+				},
+				#[cfg(not(feature = "chain-bitcoind"))]
+				Some(_) => unreachable!("wallet checkpoints require the chain-bitcoind feature"),
 			};
 
 			if let Some(best_block) = checkpoint_block {
