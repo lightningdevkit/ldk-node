@@ -2799,6 +2799,7 @@ async fn do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn onchain_wallet_recovery_includes_rescan_height() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
 	// End-to-end test for `wallet_rescan_from_height` against a bitcoind chain source. The
 	// scenario:
 	//
@@ -2806,15 +2807,15 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// 2. Shut the node down and drop all persisted state except the seed.
 	// 3. Advance the chain past the birthday.
 	// 4. Send funds to both addresses and confirm both transactions in the same block.
-	// 5. Restart a fresh node with just the seed and no rescan height. Its wallet birthday
-	//    is pinned at the funding block, so the node must not see the funds.
-	// 6. Restart with the original birthday as `wallet_rescan_from_height` and confirm both
-	//    transactions are found, preserving the previous test case.
+	// 5. Restart a fresh node with just the seed and no rescan height. Its default scan window
+	//    includes the funding block, so the node must see the funds.
+	// 6. Move the funds outside the default window, restart with the original birthday as
+	//    `wallet_rescan_from_height`, and confirm both transactions are found.
 	// 7. Restart again with the funding block itself as `wallet_rescan_from_height` and confirm
 	//    both transactions are found, proving that the configured height is inclusive.
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	// We specifically exercise the bitcoind RPC backend because that's where
-	// `rescan_from_height` is honored precisely (via `get_block_hash_by_height`).
+	// `rescan_from_height` selects a checkpoint via `get_block_hash_by_height`.
 	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
 
 	// Mine the initial 101 blocks so bitcoind's wallet can fund our later sends.
@@ -2844,8 +2845,7 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// Step 3: advance the chain past the original wallet birthday.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 10).await;
 
-	// Step 4: queue both transactions before mining so they are confirmed in the same block, as
-	// exercised by the previous version of this test.
+	// Step 4: queue both transactions before mining so they are confirmed in the same block.
 	let txid_1 = bitcoind
 		.client
 		.send_to_address(&addr_1, Amount::from_sat(premine_amount_sat))
@@ -2868,22 +2868,33 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 			.unwrap();
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 
-	// Step 5: restart a fresh node with only the seed and no rescan height. It must NOT see the
-	// funds, because its wallet birthday is the block containing both funding transactions.
-	let mut pinned_config = random_config();
-	pinned_config.node_entropy = original_node_entropy;
-	let pinned_node = setup_node(&chain_source, pinned_config);
-	pinned_node.sync_wallets().unwrap();
+	// Step 5: a fresh node without a rescan height scans the birthday margin, including
+	// the block containing both funding transactions.
+	let mut default_config = random_config();
+	default_config.node_entropy = original_node_entropy;
+	let default_node = setup_node(&chain_source, default_config);
+	default_node.sync_wallets().unwrap();
 	assert_eq!(
-		pinned_node.list_balances().spendable_onchain_balance_sats,
-		0,
-		"fresh node without rescan height should not scan its wallet birthday block"
+		default_node.list_balances().spendable_onchain_balance_sats,
+		premine_amount_sat * 2,
+		"the default scan window should include both recent funding transactions"
 	);
-	pinned_node.stop().unwrap();
-	drop(pinned_node);
+	default_node.stop().unwrap();
+	drop(default_node);
 
-	// Step 6: recover from the original wallet birthday, retaining the previous test's case where
-	// both transactions are found 11 blocks after the configured rescan height.
+	// Put the funding block at the default checkpoint, outside the default scan window.
+	// Finding these payments must now depend on the explicit, inclusive rescan height.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, birthday_margin).await;
+
+	let mut outside_window_config = random_config();
+	outside_window_config.node_entropy = original_node_entropy;
+	let outside_window_node = setup_node(&chain_source, outside_window_config);
+	outside_window_node.sync_wallets().unwrap();
+	assert_eq!(outside_window_node.list_balances().total_onchain_balance_sats, 0);
+	outside_window_node.stop().unwrap();
+	drop(outside_window_node);
+
+	// Step 6: recover from the original birthday and verify that both funding transactions are found.
 	let mut birthday_recovery_config = random_config();
 	birthday_recovery_config.node_entropy = original_node_entropy;
 	birthday_recovery_config.wallet_rescan_from_height = Some(birthday_height);
@@ -2909,6 +2920,32 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 		premine_amount_sat * 2,
 		"node recovered from the funding block should find both transactions in that block"
 	);
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn build_reports_birthday_lookup_failure_as_chain_fetch_failure() {
+	let mut core_config = corepc_node::Conf::default();
+	// Allow fetching the current tip hash, but reject getblockhash for the wallet birthday hash.
+	core_config.args.push(
+		"-rpcwhitelist=__cookie__:getblockchaininfo,getblockheader,createwallet,loadwallet,stop",
+	);
+	let bitcoind =
+		BitcoinD::with_conf(std::env::var("BITCOIND_EXE").unwrap(), &core_config).unwrap();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	for rescan_height in [None, Some(0)] {
+		let mut config = random_config();
+		config.wallet_rescan_from_height = rescan_height;
+		setup_builder!(builder, config.node_config);
+		configure_chain_source(&chain_source, &mut builder, &config);
+		let logs = Arc::new(CollectingLogWriter::new());
+		builder.set_custom_logger(logs.clone());
+		let store = NamespaceWriteFailingStore::new("bdk_wallet");
+		let result = builder.build_with_store(config.node_entropy.into(), store.clone());
+		assert!(logs.contains("Failed to resolve the wallet birthday hash at height 0"));
+		assert_eq!(result.map(|_| ()), Err(BuildError::ChainTipFetchFailed));
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), 0);
+	}
 }
 
 #[cfg(feature = "chain-bitcoind")]
@@ -10241,6 +10278,7 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_birthday_survives_restart_before_first_sync() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
 
@@ -10251,8 +10289,7 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 	let addr = helper_node.onchain_payment().new_address().unwrap();
 	helper_node.stop().unwrap();
 
-	// Pay to the address before the nodes under test are first built, i.e., before their
-	// birthday.
+	// Pay before the default scan window of the nodes under test.
 	let premine_amount_sat = 100_000;
 	premine_and_distribute_funds(
 		&bitcoind.client,
@@ -10261,7 +10298,8 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	// Put the payment before the default checkpoint, outside the birthday margin.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, birthday_margin + 6).await;
 
 	let tip_height: u32 = bitcoind.client.get_blockchain_info().unwrap().blocks.try_into().unwrap();
 	for chain_source in
@@ -10296,6 +10334,163 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 				if rescan_height == Some(0) { premine_amount_sat } else { 0 };
 			assert_eq!(node.list_balances().total_onchain_balance_sats, expected_balance_sat);
 			node.stop().unwrap();
+		}
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_birthday_margin_survives_reorg() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	for use_rest in [false, true] {
+		for (start_before_reorg, rescan_height) in [(false, None), (true, None)] {
+			let mut core_config = corepc_node::Conf::default();
+			core_config.network = "regtest";
+			core_config.args.push("-rest");
+			let bitcoind = BitcoinD::with_conf(
+				std::env::var("BITCOIND_EXE").expect("set BITCOIND_EXE"),
+				&core_config,
+			)
+			.unwrap();
+			let mining_address = bitcoind.client.new_address().unwrap();
+			let chain_source = if use_rest {
+				TestChainSource::BitcoindRestSync(&bitcoind)
+			} else {
+				TestChainSource::BitcoindRpcSync(&bitcoind)
+			};
+			let mut config = random_config();
+			setup_builder!(builder, config.node_config);
+			configure_chain_source(&chain_source, &mut builder, &config);
+
+			// Learn addresses without leaving wallet state for the node under test.
+			let helper =
+				builder.build_with_store(config.node_entropy.into(), InMemoryStore::new()).unwrap();
+			let old_address = helper.onchain_payment().new_address().unwrap();
+			let replacement_address = helper.onchain_payment().new_address().unwrap();
+			drop(helper);
+			bitcoind.client.generate_to_address(49, &mining_address).unwrap();
+			// Height 50 must be excluded; height 51 must be scanned.
+			bitcoind.client.generate_to_address(1, &old_address).unwrap();
+			let old_blocks = bitcoind.client.generate_to_address(1, &old_address).unwrap();
+			bitcoind.client.generate_to_address(birthday_margin - 1, &mining_address).unwrap();
+			config.wallet_rescan_from_height = rescan_height;
+			configure_chain_source(&chain_source, &mut builder, &config);
+			let store = NamespaceWriteFailingStore::new_for_key("bdk_wallet", "local_chain");
+			let build_node =
+				|| builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+			let mut node = build_node();
+			assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+			if start_before_reorg {
+				node.start().unwrap();
+				node.sync_wallets().unwrap();
+				assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			}
+
+			// Replace the entire birthday margin, keeping the checkpoint at height 50. The first
+			// replacement block pays the wallet, so skipping any replayed blocks loses funds.
+			bitcoind.client.invalidate_block(old_blocks.0[0].parse().unwrap()).unwrap();
+			let replacement_blocks =
+				bitcoind.client.generate_to_address(1, &replacement_address).unwrap();
+			let replacement_block =
+				bitcoind.client.get_block(replacement_blocks.0[0].parse().unwrap()).unwrap();
+			let replacement_txid = replacement_block.txdata[0].compute_txid();
+			bitcoind.client.generate_to_address(birthday_margin, &mining_address).unwrap();
+			if !start_before_reorg {
+				// Reload the original checkpoint, rather than choosing a new birthday at 51.
+				drop(node);
+				node = build_node();
+				assert_eq!(store.write_attempts.load(Ordering::Acquire), 1);
+				node.start().unwrap();
+			}
+			node.sync_wallets().unwrap();
+			assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			assert!(
+				node.list_all_payments().iter().any(|payment| matches!(
+					payment.kind,
+					PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Confirmed { height: 51, .. },
+						..
+					} if txid == replacement_txid
+				)),
+				"replacement payment must be confirmed, REST={use_rest}, started={start_before_reorg}, rescan={rescan_height:?}"
+			);
+			node.stop().unwrap();
+			drop(node);
+			let node = build_node();
+			node.start().unwrap();
+			node.sync_wallets().unwrap();
+			assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			assert!(
+				node.list_all_payments().iter().any(|payment| matches!(
+					payment.kind,
+					PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Confirmed { height: 51, .. },
+						..
+					} if txid == replacement_txid
+				)),
+				"replacement payment must be confirmed, REST={use_rest}, started={start_before_reorg}, rescan={rescan_height:?}"
+			);
+			node.stop().unwrap();
+		}
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn wallet_birthday_margin_handles_short_chains() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	for use_rest in [false, true] {
+		for height in [0, 1, birthday_margin - 1, birthday_margin, birthday_margin + 1] {
+			let mut core_config = corepc_node::Conf::default();
+			core_config.network = "regtest";
+			core_config.args.push("-rest");
+			let bitcoind = BitcoinD::with_conf(
+				std::env::var("BITCOIND_EXE").expect("set BITCOIND_EXE"),
+				&core_config,
+			)
+			.unwrap();
+			let chain_source = if use_rest {
+				TestChainSource::BitcoindRestSync(&bitcoind)
+			} else {
+				TestChainSource::BitcoindRpcSync(&bitcoind)
+			};
+			let mut config = random_config();
+			setup_builder!(builder, config.node_config);
+			configure_chain_source(&chain_source, &mut builder, &config);
+			let helper =
+				builder.build_with_store(config.node_entropy.into(), InMemoryStore::new()).unwrap();
+			let address = helper.onchain_payment().new_address().unwrap();
+			drop(helper);
+			if height > 0 {
+				bitcoind.client.generate_to_address(1, &address).unwrap();
+			}
+			if height > 1 {
+				let mining_address = bitcoind.client.new_address().unwrap();
+				bitcoind.client.generate_to_address(height - 1, &mining_address).unwrap();
+			}
+			for rescan_height in [None, Some(0)] {
+				config.wallet_rescan_from_height = rescan_height;
+				configure_chain_source(&chain_source, &mut builder, &config);
+				let node = builder
+					.build_with_store(config.node_entropy.into(), InMemoryStore::new())
+					.unwrap();
+				node.start().unwrap();
+				node.sync_wallets().unwrap();
+				let expected =
+					if height > 0 && (height <= birthday_margin || rescan_height == Some(0)) {
+						50 * 100_000_000
+					} else {
+						0
+					};
+				assert_eq!(
+					node.list_balances().total_onchain_balance_sats,
+					expected,
+					"REST={use_rest}, tip={height}, rescan={rescan_height:?}"
+				);
+				node.stop().unwrap();
+			}
 		}
 	}
 }

@@ -72,10 +72,10 @@
   an LSP when an inbound payment is received through an LSPS2 just-in-time channel.
 - The Bitcoin Core RPC and REST chain-source builder methods now accept an optional
   `wallet_rescan_from_height` argument. Passing a height lets fresh wallets rescan from a known
-  birthday block instead of checkpointing at the current tip, which is useful when restoring a
-  wallet on a pruned node where the full history is unavailable but the wallet birthday height is
-  known. Existing wallets are not rewound, and future heights fail the build. Passing `Some(0)`
-  rescans from genesis; passing `None` keeps the default current-tip checkpoint behavior. (#884)
+  birthday block, which is useful when restoring a wallet on a pruned node where the full history
+  is unavailable but the wallet birthday height is known. Existing wallets are not rewound, and
+  future heights fail the build. Passing `Some(0)` rescans from genesis; passing `None` checkpoints
+  12 blocks behind the current tip, or at genesis on shorter chains. (#884, #1274)
 - `EsploraSyncConfig` and `ElectrumSyncConfig` now support `force_wallet_full_scan`. When set,
   the on-chain wallet keeps using BDK `full_scan` instead of incremental sync until a full scan
   succeeds, allowing restored wallets to rediscover funds sent to previously-unknown addresses.
@@ -97,6 +97,10 @@
   transaction.
 
 ## Bug Fixes and Improvements
+- New Bitcoin Core RPC/REST wallets default to a checkpoint 12 blocks behind the chain tip
+  (or genesis on shorter chains), allowing reorgs within that window to be replayed. This adds
+  up to 12 blocks of initial scanning. Existing wallets are unchanged. Deeper reorgs that remove the
+  birthday checkpoint can still prevent wallet synchronization and require recovery. (#1274)
 - `Node::bump_channel_funding_fee` can now fee-bump a splice made with
   `Node::splice_in_with_all` without spending the anchor reserve or failing for lack of a change
   output. The splice now spends the wallet's confirmed UTXOs in full, so a bump is paid by adding
