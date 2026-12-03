@@ -137,7 +137,7 @@ use config::{
 	LNURL_AUTH_TIMEOUT_SECS, NODE_ANN_BCAST_INTERVAL, PEER_RECONNECTION_INTERVAL,
 	RGS_SYNC_INTERVAL,
 };
-use connection::ConnectionManager;
+use connection::{ConnectPeerResult, ConnectionManager};
 pub use error::Error as NodeError;
 use error::Error;
 pub use event::{Event, SpliceFailureReason, SpliceOutput, SpliceParameters};
@@ -1410,7 +1410,9 @@ impl Node {
 
 	/// Connect to a node on the peer-to-peer network.
 	///
-	/// If `persist` is set to `true`, we'll remember the peer and reconnect to it on restart.
+	/// If `persist` is set to `true`, we'll remember the peer and reconnect to it on restart. The
+	/// address of an already persisted peer is only updated if we establish a new outbound
+	/// connection to `address`.
 	/// Outbound connection attempts fail with [`Error::ConnectionFailed`] if
 	/// [`Config::disable_lightning_connections`] is set to `true`.
 	pub fn connect(
@@ -1421,24 +1423,38 @@ impl Node {
 		}
 
 		let peer_info = PeerInfo { node_id, address };
-
-		let con_node_id = peer_info.node_id;
-		let con_addr = peer_info.address.clone();
-		let con_cm = Arc::clone(&self.connection_manager);
-
-		// We need to use our main runtime here as a local runtime might not be around to poll
-		// connection futures going forward.
-		self.runtime.block_on(async move {
-			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await
-		})?;
+		let connect_result = self.connect_peer(peer_info.node_id, peer_info.address.clone())?;
 
 		log_info!(self.logger, "Connected to peer {}@{}. ", peer_info.node_id, peer_info.address);
 
 		if persist {
-			self.runtime.block_on(self.peer_store.add_peer(peer_info))?;
+			self.persist_peer(peer_info, connect_result)?;
 		}
 
 		Ok(())
+	}
+
+	fn connect_peer(
+		&self, node_id: PublicKey, address: SocketAddress,
+	) -> Result<ConnectPeerResult, Error> {
+		let con_cm = Arc::clone(&self.connection_manager);
+		// We need to use our main runtime here as a local runtime might not be around to poll
+		// connection futures going forward.
+		self.runtime
+			.block_on(async move { con_cm.connect_peer_if_necessary(node_id, address).await })
+	}
+
+	fn persist_peer(
+		&self, peer_info: PeerInfo, connect_result: ConnectPeerResult,
+	) -> Result<(), Error> {
+		match connect_result {
+			ConnectPeerResult::Dialed => {
+				self.runtime.block_on(self.peer_store.upsert_peer(peer_info))
+			},
+			ConnectPeerResult::NotDialed => {
+				self.runtime.block_on(self.peer_store.add_peer(peer_info))
+			},
+		}
 	}
 
 	/// Disconnects the peer with the given node id.
@@ -1474,16 +1490,7 @@ impl Node {
 		disable_counterparty_reserve: bool,
 	) -> Result<UserChannelId, Error> {
 		let peer_info = PeerInfo { node_id, address };
-
-		let con_node_id = peer_info.node_id;
-		let con_addr = peer_info.address.clone();
-		let con_cm = Arc::clone(&self.connection_manager);
-
-		// We need to use our main runtime here as a local runtime might not be around to poll
-		// connection futures going forward.
-		self.runtime.block_on(async move {
-			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await
-		})?;
+		let connect_result = self.connect_peer(peer_info.node_id, peer_info.address.clone())?;
 
 		let funding_fee_rate = fee_rate.unwrap_or_else(|| {
 			self.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding)
@@ -1583,7 +1590,7 @@ impl Node {
 					zero_reserve_string,
 					peer_info.node_id
 				);
-				self.runtime.block_on(self.peer_store.add_peer(peer_info))?;
+				self.persist_peer(peer_info, connect_result)?;
 				Ok(UserChannelId(user_channel_id))
 			},
 			Err(e) => {
