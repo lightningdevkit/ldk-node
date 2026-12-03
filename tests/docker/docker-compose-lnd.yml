@@ -1,6 +1,6 @@
 services:
   bitcoin:
-    image: blockstream/bitcoind:31.1
+    image: blockstream/bitcoind:32.1
     platform: linux/amd64
     command:
       [
