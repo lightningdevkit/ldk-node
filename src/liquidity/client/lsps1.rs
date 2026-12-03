@@ -506,7 +506,7 @@ impl LSPS1Liquidity {
 		// We need to use our main runtime here as a local runtime might not be around to poll
 		// connection futures going forward.
 		self.runtime.block_on(async move {
-			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await
+			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await.map(|_| ())
 		})?;
 
 		log_info!(self.logger, "Connected to LSP {}@{}. ", lsps1_node.node_id, lsps1_node.address);
@@ -549,7 +549,7 @@ impl LSPS1Liquidity {
 		// We need to use our main runtime here as a local runtime might not be around to poll
 		// connection futures going forward.
 		self.runtime.block_on(async move {
-			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await
+			con_cm.connect_peer_if_necessary(con_node_id, con_addr).await.map(|_| ())
 		})?;
 
 		let liquidity_source = Arc::clone(&self.liquidity_source);
