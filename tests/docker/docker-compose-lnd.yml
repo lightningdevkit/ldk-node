@@ -1,6 +1,6 @@
 services:
   bitcoin:
-    image: blockstream/bitcoind:31.1
+    image: blockstream/bitcoind:32.1
     platform: linux/amd64
     command:
       [
@@ -53,7 +53,7 @@ services:
       - bitcoin-electrs
 
   lnd:
-    image: lightninglabs/lnd:v0.20.1-beta
+    image: lightninglabs/lnd:v0.21.8-beta
     container_name: ldk-node-lnd
     depends_on:
       bitcoin:

@@ -9621,15 +9621,12 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
 
-	let exact_variants = [
-		OpenChannelVariant::Standard,
-		OpenChannelVariant::Announced,
-		OpenChannelVariant::ZeroReserve,
-	];
-	let with_all_variants = [
-		OpenChannelVariant::StandardWithAll,
-		OpenChannelVariant::AnnouncedWithAll,
-		OpenChannelVariant::ZeroReserveWithAll,
+	// Each node pair covers one exact-amount and one all-funds variant, as every node holds
+	// connections to bitcoind, which only accepts a limited number of HTTP clients.
+	let variants = [
+		(OpenChannelVariant::Standard, OpenChannelVariant::StandardWithAll),
+		(OpenChannelVariant::Announced, OpenChannelVariant::AnnouncedWithAll),
+		(OpenChannelVariant::ZeroReserve, OpenChannelVariant::ZeroReserveWithAll),
 	];
 
 	let premine_amount_sat = 1_000_000;
@@ -9637,20 +9634,12 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	let anchor_reserve_sat = 25_000;
 
 	let mut addresses = Vec::new();
-	let mut exact_cases = Vec::new();
-	for variant in exact_variants {
+	let mut cases = Vec::new();
+	for (exact_variant, with_all_variant) in variants {
 		let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
 		addresses.push(node_a.onchain_payment().new_address().unwrap());
 		addresses.push(node_b.onchain_payment().new_address().unwrap());
-		exact_cases.push((variant, node_a, node_b));
-	}
-
-	let mut with_all_cases = Vec::new();
-	for variant in with_all_variants {
-		let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-		addresses.push(node_a.onchain_payment().new_address().unwrap());
-		addresses.push(node_b.onchain_payment().new_address().unwrap());
-		with_all_cases.push((variant, node_a, node_b));
+		cases.push((exact_variant, with_all_variant, node_a, node_b));
 	}
 
 	premine_and_distribute_funds(
@@ -9661,26 +9650,26 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 	)
 	.await;
 
-	for (_, node_a, node_b) in exact_cases.iter().chain(with_all_cases.iter()) {
+	for (_, _, node_a, node_b) in cases.iter() {
 		node_a.sync_wallets().unwrap();
 		node_b.sync_wallets().unwrap();
 		assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 		assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 	}
 
-	for (variant, node_a, node_b) in exact_cases {
+	for (exact_variant, _, node_a, node_b) in cases.iter() {
 		assert_eq!(
 			Err(NodeError::InsufficientFunds),
-			open_channel_variant(variant, &node_a, &node_b, exact_channel_amount_sat),
+			open_channel_variant(*exact_variant, node_a, node_b, exact_channel_amount_sat),
 			"{} should require funds for the channel amount plus anchor reserve",
-			variant.label()
+			exact_variant.label()
 		);
-		node_a.stop().unwrap();
-		node_b.stop().unwrap();
+		assert!(node_a.list_channels().is_empty());
+		assert_eq!(node_a.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 	}
 
 	let mut opened_with_all_cases = Vec::new();
-	for (variant, node_a, node_b) in with_all_cases {
+	for (_, variant, node_a, node_b) in cases {
 		open_channel_variant(variant, &node_a, &node_b, 0)
 			.unwrap_or_else(|e| panic!("{} failed: {e:?}", variant.label()));
 
