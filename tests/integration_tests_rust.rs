@@ -2886,6 +2886,14 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// Finding these payments must now depend on the explicit, inclusive rescan height.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 10).await;
 
+	let mut outside_window_config = random_config();
+	outside_window_config.node_entropy = original_node_entropy;
+	let outside_window_node = setup_node(&chain_source, outside_window_config);
+	outside_window_node.sync_wallets().unwrap();
+	assert_eq!(outside_window_node.list_balances().total_onchain_balance_sats, 0);
+	outside_window_node.stop().unwrap();
+	drop(outside_window_node);
+
 	// Step 6: recover from the original wallet birthday, retaining the previous test's case where
 	// both transactions are found 11 blocks after the configured rescan height.
 	let mut birthday_recovery_config = random_config();
