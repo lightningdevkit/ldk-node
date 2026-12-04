@@ -77,7 +77,8 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 | `chain-esplora` | Esplora chain source |
 | `chain-electrum` | Electrum chain source |
 | `chain-bitcoind` | Bitcoin Core RPC and REST chain source |
-| `storage-sqlite` | SQLite storage |
+| `storage-sqlite` | SQLite storage, linking the system's SQLite library |
+| `storage-sqlite-bundled` | SQLite storage, building SQLite from source |
 | `storage-filesystem` | Filesystem storage |
 | `storage-vss` | Versioned Storage Service storage |
 | `storage-postgres` | PostgreSQL storage |
@@ -87,8 +88,12 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 | `uniffi-default` | The standard language-binding feature set |
 
 The `default` feature set preserves the native Rust API's previous behavior. It enables all three
-chain sources, SQLite, filesystem and VSS storage, and unified payments. PostgreSQL and UniFFI
-remain opt-in. Every build must enable at least one chain source feature.
+chain sources, bundled SQLite, filesystem and VSS storage, and unified payments. PostgreSQL and
+UniFFI remain opt-in. Every build must enable at least one chain source feature.
+
+`storage-sqlite` links the SQLite library installed on the system, which hence needs to be
+available at build time and at runtime. Enable `storage-sqlite-bundled` instead to build SQLite from
+source and link it statically, which requires a C compiler.
 
 On Linux, `storage-postgres` uses the system OpenSSL installation and requires the OpenSSL
 development headers and `pkg-config`. Enable `storage-postgres-vendored-tls` instead to build
@@ -98,11 +103,12 @@ Disable the default features to select only the functionality and dependencies a
 needs. For example:
 
 ```shell
-cargo build --no-default-features --features chain-esplora,storage-sqlite
+cargo build --no-default-features --features chain-esplora,storage-sqlite-bundled
 ```
 
-`uniffi-default` enables UniFFI, Esplora, Electrum, SQLite, VSS, and unified payments. It excludes
-Bitcoin Core, filesystem storage, and PostgreSQL. Binding users can add any of those features:
+`uniffi-default` enables UniFFI, Esplora, Electrum, bundled SQLite, VSS, and unified payments. It
+excludes Bitcoin Core, filesystem storage, and PostgreSQL. Binding users can add any of those
+features:
 
 ```shell
 cargo build --no-default-features --features uniffi-default,chain-bitcoind
