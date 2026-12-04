@@ -1895,31 +1895,24 @@ fn build_with_store_internal(
 			// Default to a checkpoint behind the tip so a reorg does not immediately invalidate
 			// the wallet's sparse birthday checkpoint. Scan at least the requested history and
 			// at least the birthday margin, even when an explicit rescan height is supplied.
-			let checkpoint_height = match wallet_rescan_from_height {
-				None => {
-					chain_tip_opt.map(|tip| tip.height.saturating_sub(WALLET_BIRTHDAY_BLOCK_BUFFER))
-				},
-				#[cfg(feature = "chain-bitcoind")]
-				Some(height) => {
-					let chain_tip = chain_tip_opt.ok_or(BuildError::ChainTipFetchFailed)?;
-					if height > chain_tip.height {
+			let checkpoint_height = if let Some(chain_tip) = chain_tip_opt {
+				let mut height = chain_tip.height.saturating_sub(WALLET_BIRTHDAY_BLOCK_BUFFER);
+				if let Some(rescan_height) = wallet_rescan_from_height {
+					if rescan_height > chain_tip.height {
 						log_error!(
 							logger,
 							"Wallet rescan height {} is above current chain tip {}.",
-							height,
+							rescan_height,
 							chain_tip.height
 						);
 						return Err(BuildError::WalletRescanHeightTooHigh);
 					}
 					// Synchronization connects blocks strictly above the checkpoint.
-					Some(
-						height
-							.saturating_sub(1)
-							.min(chain_tip.height.saturating_sub(WALLET_BIRTHDAY_BLOCK_BUFFER)),
-					)
-				},
-				#[cfg(not(feature = "chain-bitcoind"))]
-				Some(_) => unreachable!("wallet rescans require the chain-bitcoind feature"),
+					height = height.min(rescan_height.saturating_sub(1));
+				}
+				Some(height)
+			} else {
+				None
 			};
 			let checkpoint_block: Option<BlockLocator> = match checkpoint_height {
 				None => None,
