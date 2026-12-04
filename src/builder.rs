@@ -237,12 +237,11 @@ pub enum BuildError {
 	AsyncPaymentsConfigMismatch,
 	/// An attempt to setup a DNS Resolver failed.
 	DNSResolverSetupFailed,
-	/// We failed to determine the current chain tip on first startup.
+	/// We failed to fetch the current tip hash or the wallet birthday hash on first startup.
 	///
-	/// Returned when a fresh node is built against a Bitcoin Core RPC or REST chain source that
-	/// is unreachable or misconfigured, so we cannot learn the tip height/hash to use as the
-	/// wallet birthday. Falling back to genesis would silently force a full-history rescan on
-	/// the next successful startup, so we abort instead.
+	/// Returned when a fresh node's Bitcoin Core RPC or REST chain source fails to provide the
+	/// current tip hash or the wallet birthday hash. Falling back to genesis would silently
+	/// force a full-history rescan on the next successful startup, so we abort instead.
 	ChainTipFetchFailed,
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
@@ -287,7 +286,7 @@ impl fmt::Display for BuildError {
 			Self::ChainTipFetchFailed => {
 				write!(
 					f,
-					"Failed to determine the current chain tip on first startup. Verify the chain data source is reachable and correctly configured."
+					"Failed to fetch the current tip hash or the wallet birthday hash on first startup. Verify the chain data source is reachable and correctly configured."
 				)
 			},
 			Self::WalletRescanHeightTooHigh => {
@@ -1944,11 +1943,11 @@ fn build_with_store_internal(
 						.map_err(|e| {
 							log_error!(
 								logger,
-								"Failed to resolve wallet checkpoint block hash at height {}: {:?}",
+								"Failed to resolve the wallet birthday hash at height {}: {:?}",
 								height,
 								e
 							);
-							BuildError::WalletSetupFailed
+							BuildError::ChainTipFetchFailed
 						})?;
 					Some(BlockLocator::new(hash, height))
 				},

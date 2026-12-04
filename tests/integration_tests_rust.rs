@@ -2926,6 +2926,32 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn build_reports_birthday_lookup_failure_as_chain_fetch_failure() {
+	let mut core_config = corepc_node::Conf::default();
+	// Allow fetching the current tip hash, but reject getblockhash for the wallet birthday hash.
+	core_config.args.push(
+		"-rpcwhitelist=__cookie__:getblockchaininfo,getblockheader,createwallet,loadwallet,stop",
+	);
+	let bitcoind =
+		BitcoinD::with_conf(std::env::var("BITCOIND_EXE").unwrap(), &core_config).unwrap();
+	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
+	for rescan_height in [None, Some(0)] {
+		let mut config = random_config();
+		config.wallet_rescan_from_height = rescan_height;
+		setup_builder!(builder, config.node_config);
+		configure_chain_source(&chain_source, &mut builder, &config);
+		let logs = Arc::new(CollectingLogWriter::new());
+		builder.set_custom_logger(logs.clone());
+		let store = NamespaceWriteFailingStore::new("bdk_wallet");
+		let result = builder.build_with_store(config.node_entropy.into(), store.clone());
+		assert!(logs.contains("Failed to resolve the wallet birthday hash at height 0"));
+		assert_eq!(result.map(|_| ()), Err(BuildError::ChainTipFetchFailed));
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), 0);
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn build_fails_when_wallet_rescan_height_is_above_tip() {
 	let (bitcoind, _electrsd) = setup_bitcoind_and_electrsd();
 	let current_tip_height: u32 = bitcoind
