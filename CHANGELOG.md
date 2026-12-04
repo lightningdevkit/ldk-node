@@ -45,6 +45,22 @@
 - `BalanceDetails::spendable_onchain_balance_sats` no longer includes wallet outputs selected
   as inputs of a channel funding transaction or splice that has yet to confirm. They remain
   part of `total_onchain_balance_sats` until the transaction is seen by a wallet sync. (#1037)
+- Splices on zero-conf channels, e.g., with peers in `Config::trusted_peers_0conf` or LSPs
+  trusted for zero-conf, are no longer zero-conf themselves. Following LDK, a splice now
+  requires six confirmations before it locks, independent of the channel's own minimum depth.
+  This also applies to existing channels.
+- An LSPS2 service now enforces the `max_client_to_self_delay` agreed upon in the selected
+  opening fee parameters when opening a JIT channel. If the client's `to_self_delay` exceeds it,
+  the channel open fails. LDK clients use a `to_self_delay` of 144 blocks by default, so a
+  service configured with a lower `LSPS2ServiceConfig::max_client_to_self_delay` will fail to
+  open JIT channels to them.
+- The `chain-electrum` feature is no longer enabled by default, including in `uniffi-default`.
+  Following LDK, which considers its Electrum syncing unreliable for Lightning use, the Electrum
+  chain source is now only compiled when building with `RUSTFLAGS="--cfg buggy_electrum_sync"`
+  in addition to enabling `chain-electrum`.
+- `Node::sign_message` now returns a `Result` and fails with `NodeError::MessageSigningFailed` if
+  the prefixed message would serialize as a signed gossip message, as LDK refuses to sign such
+  messages.
 
 ## Feature and API updates
 - `Node::splice_out_max` withdraws the maximum available channel balance to an on-chain address.
@@ -101,8 +117,8 @@
   `Node::splice_in_with_all` without spending the anchor reserve or failing for lack of a change
   output. The splice now spends the wallet's confirmed UTXOs in full, so a bump is paid by adding
   less to the channel, and any required anchor reserve is kept as a fixed output back to the
-  wallet. A bump past the splice's maximum feerate rebuilds it from all confirmed funds,
-  including coins confirmed since. (#1168)
+  wallet. If adding less would leave less than dust to add, the bump instead rebuilds the
+  splice from all confirmed funds, including coins confirmed since. (#1168)
 - Building a fresh node against a Bitcoin Core RPC or REST chain source that fails to return the
   current chain tip now aborts with a new `BuildError::ChainTipFetchFailed` variant instead of
   silently pinning the wallet birthday to genesis, which would have forced a full-history rescan

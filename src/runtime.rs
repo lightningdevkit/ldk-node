@@ -166,6 +166,7 @@ impl Runtime {
 		*background_processor_task = Some(handle);
 	}
 
+	#[cfg_attr(not(all(feature = "chain-electrum", buggy_electrum_sync)), allow(dead_code))]
 	pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
 	where
 		F: FnOnce() -> R + Send + 'static,

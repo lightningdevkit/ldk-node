@@ -103,6 +103,7 @@ impl SortedTransactions {
 		SortedTransactions(txs)
 	}
 
+	#[cfg_attr(not(all(feature = "chain-electrum", buggy_electrum_sync)), allow(dead_code))]
 	pub(crate) fn into_inner(self) -> Vec<Transaction> {
 		self.0
 	}

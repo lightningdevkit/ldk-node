@@ -502,6 +502,7 @@ impl Wallet {
 		self.inner.lock().expect("lock").start_sync_with_revealed_spks().build()
 	}
 
+	#[cfg_attr(not(all(feature = "chain-electrum", buggy_electrum_sync)), allow(dead_code))]
 	pub(crate) fn get_cached_txs(&self) -> Vec<Arc<Transaction>> {
 		self.inner.lock().expect("lock").tx_graph().full_txs().map(|tx_node| tx_node.tx).collect()
 	}
@@ -4766,7 +4767,7 @@ impl WalletKeysManager {
 		Self { inner, wallet, logger }
 	}
 
-	pub fn sign_message(&self, msg: &[u8]) -> String {
+	pub fn sign_message(&self, msg: &[u8]) -> Result<String, ()> {
 		message_signing::sign(msg, &self.inner.get_node_secret_key())
 	}
 
@@ -4927,7 +4928,10 @@ fn ldk_to_bdk_satisfaction_weight(ldk_satisfaction_weight: u64) -> Weight {
 	)
 }
 
-#[cfg(all(test, any(feature = "chain-esplora", feature = "chain-electrum")))]
+#[cfg(all(
+	test,
+	any(feature = "chain-esplora", all(feature = "chain-electrum", buggy_electrum_sync))
+))]
 mod tests {
 	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4941,7 +4945,11 @@ mod tests {
 	use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
 
 	use super::*;
-	#[cfg(all(not(feature = "chain-esplora"), feature = "chain-electrum"))]
+	#[cfg(all(
+		not(feature = "chain-esplora"),
+		feature = "chain-electrum",
+		buggy_electrum_sync
+	))]
 	use crate::config::ElectrumSyncConfig;
 	#[cfg(feature = "chain-esplora")]
 	use crate::config::EsploraSyncConfig;
@@ -5290,7 +5298,11 @@ mod tests {
 			node_metrics,
 		)
 		.unwrap();
-		#[cfg(all(not(feature = "chain-esplora"), feature = "chain-electrum"))]
+		#[cfg(all(
+			not(feature = "chain-esplora"),
+			feature = "chain-electrum",
+			buggy_electrum_sync
+		))]
 		let (chain_source, _) = ChainSource::new_electrum(
 			"tcp://localhost:1".to_string(),
 			ElectrumSyncConfig::default(),

@@ -30,7 +30,6 @@ panic = 'abort'     # Abort on panic
 [features]
 default = [
 	"chain-esplora",
-	"chain-electrum",
 	"chain-bitcoind",
 	"storage-sqlite",
 	"storage-filesystem",
@@ -45,6 +44,8 @@ chain-esplora = [
 	"lightning-transaction-sync/esplora-async-https",
 	"lightning-transaction-sync/time",
 ]
+# Requires building with `RUSTFLAGS="--cfg buggy_electrum_sync"`, as LDK only provides Electrum
+# syncing behind that flag. Without it, the Electrum chain source is not compiled.
 chain-electrum = [
 	"dep:bdk_electrum",
 	"dep:electrum-client",
@@ -66,7 +67,6 @@ uniffi = ["dep:uniffi"]
 uniffi-default = [
 	"uniffi",
 	"chain-esplora",
-	"chain-electrum",
 	"storage-sqlite",
 	"storage-vss",
 	"unified-payments",
@@ -86,18 +86,18 @@ uniffi-default = [
 #lightning-macros = { version = "0.2.0" }
 #lightning-dns-resolver = { version = "0.3.0" }
 
-lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["std"] }
-lightning-types = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5" }
-lightning-invoice = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["std"] }
-lightning-net-tokio = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5" }
-lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["tokio"], optional = true }
-lightning-background-processor = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5" }
-lightning-rapid-gossip-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5" }
-lightning-block-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["rest-client", "rpc-client", "tokio"], optional = true }
-lightning-transaction-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", optional = true }
-lightning-liquidity = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["std"] }
-lightning-macros = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5" }
-lightning-dns-resolver = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", optional = true }
+lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std"] }
+lightning-types = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
+lightning-invoice = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std"] }
+lightning-net-tokio = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
+lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["tokio"], optional = true }
+lightning-background-processor = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
+lightning-rapid-gossip-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
+lightning-block-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["rest-client", "rpc-client", "tokio"], optional = true }
+lightning-transaction-sync = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", optional = true }
+lightning-liquidity = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std"] }
+lightning-macros = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6" }
+lightning-dns-resolver = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", optional = true }
 
 bdk_chain = { version = "0.23.3", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.2", default-features = false, features = ["async-https-rustls", "tokio"], optional = true }
@@ -132,14 +132,14 @@ postgres-native-tls = { version = "0.5", default-features = false, features = ["
 vss-client = { package = "vss-client-ng", version = "0.6", optional = true }
 prost = { version = "0.11.6", default-features = false, optional = true}
 #bitcoin-payment-instructions = { version = "0.6" }
-bitcoin-payment-instructions = { git = "https://github.com/benthecarman/bitcoin-payment-instructions", rev = "3dbe11bdf8916639df42476501fb40f87b253e84", optional = true }
+bitcoin-payment-instructions = { git = "https://github.com/benthecarman/bitcoin-payment-instructions", rev = "f94a645161c24dcbe09eac5a62925a207701c588", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["winbase"] }
 
 [dev-dependencies]
-lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["std", "_test_utils"] }
-lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "d7a980641c6325ddda5072a0f470ef8392676cf5", features = ["tokio"] }
+lightning = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["std", "_test_utils"] }
+lightning-persister = { git = "https://github.com/lightningdevkit/rust-lightning", rev = "faf1e513b8e58acba9cd6c6d18d538d27aee1de6", features = ["tokio"] }
 rand = { version = "0.9.2", default-features = false, features = ["std", "thread_rng", "os_rng"] }
 proptest = "1.0.0"
 regex = "1.5.6"
@@ -181,6 +181,7 @@ check-cfg = [
 	"cfg(cycle_tests)",
 	"cfg(hrn_tests)",
 	"cfg(zero_fee_commitment_tests)",
+	"cfg(buggy_electrum_sync)",
 ]
 
 [[bench]]

@@ -57,12 +57,13 @@ use vss_client::headers::VssHeaderProvider;
 use crate::chain::ChainSource;
 #[cfg(feature = "chain-bitcoind")]
 use crate::config::BitcoindRestClientConfig;
+#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
+use crate::config::ElectrumSyncConfig;
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole, Config,
-	ElectrumSyncConfig, EsploraSyncConfig, HRNResolverConfig, TorConfig,
-	CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT,
-	DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY,
-	PAYMENT_CACHE_WARMUP_COUNT,
+	EsploraSyncConfig, HRNResolverConfig, TorConfig, CHANNEL_TX_FACTS_CACHE_CAPACITY,
+	CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
+	DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT,
 };
 use crate::connection::ConnectionManager;
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
@@ -130,7 +131,7 @@ enum ChainDataSourceConfig {
 		headers: HashMap<String, String>,
 		sync_config: Option<EsploraSyncConfig>,
 	},
-	#[cfg(feature = "chain-electrum")]
+	#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 	Electrum { server_url: String, sync_config: Option<ElectrumSyncConfig> },
 	#[cfg(feature = "chain-bitcoind")]
 	Bitcoind {
@@ -433,7 +434,7 @@ impl NodeBuilder {
 	///
 	/// If no `sync_config` is given, default values are used. See [`ElectrumSyncConfig`] for more
 	/// information.
-	#[cfg(feature = "chain-electrum")]
+	#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 	pub fn set_chain_source_electrum(
 		&mut self, server_url: String, sync_config: Option<ElectrumSyncConfig>,
 	) -> &mut Self {
@@ -1099,7 +1100,7 @@ impl Builder {
 	}
 }
 
-#[cfg(all(feature = "uniffi", feature = "chain-electrum"))]
+#[cfg(all(feature = "uniffi", feature = "chain-electrum", buggy_electrum_sync))]
 #[uniffi::export]
 impl Builder {
 	/// Configures the [`Node`] instance to source its chain data from the given Electrum server.
@@ -1691,7 +1692,7 @@ fn build_with_store_internal(
 			)
 			.map_err(|()| BuildError::ChainSourceSetupFailed)?
 		},
-		#[cfg(feature = "chain-electrum")]
+		#[cfg(all(feature = "chain-electrum", buggy_electrum_sync))]
 		Some(ChainDataSourceConfig::Electrum { server_url, sync_config }) => {
 			let sync_config = sync_config.unwrap_or(ElectrumSyncConfig::default());
 			ChainSource::new_electrum(
@@ -2723,6 +2724,9 @@ pub(crate) fn optionally_install_rustls_cryptoprovider() {
 	INIT_CRYPTO.call_once(|| {
 		// Ensure we always install a `CryptoProvider` for `rustls` if it was somehow not previously installed by now.
 		if rustls::crypto::CryptoProvider::get_default().is_none() {
+			// rustls 0.23.48 deprecates the `ring` provider for lacking post-quantum key exchange,
+			// but it remains the backend our dependencies are built with.
+			#[allow(deprecated)]
 			let _ = rustls::crypto::ring::default_provider().install_default();
 		}
 
