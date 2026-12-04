@@ -2799,6 +2799,7 @@ async fn do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn onchain_wallet_recovery_includes_rescan_height() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
 	// End-to-end test for `wallet_rescan_from_height` against a bitcoind chain source. The
 	// scenario:
 	//
@@ -2868,7 +2869,7 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 			.unwrap();
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
 
-	// Step 5: a fresh node without a rescan height scans the last 10 blocks, including
+	// Step 5: a fresh node without a rescan height scans the birthday margin, including
 	// the block containing both funding transactions.
 	let mut default_config = random_config();
 	default_config.node_entropy = original_node_entropy;
@@ -2884,7 +2885,7 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 
 	// Put the funding block at the default checkpoint, outside the default scan window.
 	// Finding these payments must now depend on the explicit, inclusive rescan height.
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 10).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, birthday_margin).await;
 
 	let mut outside_window_config = random_config();
 	outside_window_config.node_entropy = original_node_entropy;
@@ -10255,6 +10256,7 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_birthday_survives_restart_before_first_sync() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = TestChainSource::BitcoindRpcSync(&bitcoind);
 
@@ -10274,8 +10276,8 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 		Amount::from_sat(premine_amount_sat),
 	)
 	.await;
-	// Put the payment before the default checkpoint, 10 blocks behind the tip.
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 16).await;
+	// Put the payment before the default checkpoint, outside the birthday margin.
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, birthday_margin + 6).await;
 
 	let tip_height: u32 = bitcoind.client.get_blockchain_info().unwrap().blocks.try_into().unwrap();
 	for chain_source in
@@ -10317,9 +10319,11 @@ async fn wallet_birthday_survives_restart_before_first_sync() {
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_birthday_margin_survives_reorg() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
+	let tip_height = (50 + birthday_margin) as u32;
 	for use_rest in [false, true] {
 		for (start_before_reorg, rescan_height) in
-			[(false, None), (true, None), (false, Some(60)), (true, Some(60))]
+			[(false, None), (true, None), (false, Some(tip_height)), (true, Some(tip_height))]
 		{
 			let mut core_config = corepc_node::Conf::default();
 			core_config.network = "regtest";
@@ -10349,8 +10353,8 @@ async fn wallet_birthday_margin_survives_reorg() {
 			// Height 50 must be excluded; height 51 must be scanned.
 			bitcoind.client.generate_to_address(1, &old_address).unwrap();
 			let old_blocks = bitcoind.client.generate_to_address(1, &old_address).unwrap();
-			bitcoind.client.generate_to_address(9, &mining_address).unwrap();
-			// Even an explicit rescan from the tip must retain the 10-block margin.
+			bitcoind.client.generate_to_address(birthday_margin - 1, &mining_address).unwrap();
+			// Even an explicit rescan from the tip must retain the birthday margin.
 			config.wallet_rescan_from_height = rescan_height;
 			configure_chain_source(&chain_source, &mut builder, &config);
 			let store = NamespaceWriteFailingStore::new_for_key("bdk_wallet", "local_chain");
@@ -10364,11 +10368,11 @@ async fn wallet_birthday_margin_survives_reorg() {
 				assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
 			}
 
-			// Replace exactly 10 blocks, keeping the checkpoint at height 50. The first
+			// Replace the entire birthday margin, keeping the checkpoint at height 50. The first
 			// replacement block pays the wallet, so skipping any replayed blocks loses funds.
 			bitcoind.client.invalidate_block(old_blocks.0[0].parse().unwrap()).unwrap();
 			bitcoind.client.generate_to_address(1, &replacement_address).unwrap();
-			bitcoind.client.generate_to_address(10, &mining_address).unwrap();
+			bitcoind.client.generate_to_address(birthday_margin, &mining_address).unwrap();
 			if !start_before_reorg {
 				// Reload the original checkpoint, rather than choosing a new birthday at 51.
 				drop(node);
@@ -10392,8 +10396,9 @@ async fn wallet_birthday_margin_survives_reorg() {
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn wallet_birthday_margin_handles_short_chains() {
+	let birthday_margin = (ANTI_REORG_DELAY * 2) as usize;
 	for use_rest in [false, true] {
-		for height in [0, 1, 9, 10, 11] {
+		for height in [0, 1, birthday_margin - 1, birthday_margin, birthday_margin + 1] {
 			let mut core_config = corepc_node::Conf::default();
 			core_config.network = "regtest";
 			core_config.args.push("-rest");
@@ -10429,11 +10434,12 @@ async fn wallet_birthday_margin_handles_short_chains() {
 					.unwrap();
 				node.start().unwrap();
 				node.sync_wallets().unwrap();
-				let expected = if height > 0 && (height <= 10 || rescan_height == Some(0)) {
-					50 * 100_000_000
-				} else {
-					0
-				};
+				let expected =
+					if height > 0 && (height <= birthday_margin || rescan_height == Some(0)) {
+						50 * 100_000_000
+					} else {
+						0
+					};
 				assert_eq!(
 					node.list_balances().total_onchain_balance_sats,
 					expected,

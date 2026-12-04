@@ -75,7 +75,7 @@
   birthday block, which is useful when restoring a wallet on a pruned node where the full history
   is unavailable but the wallet birthday height is known. Existing wallets are not rewound, and
   future heights fail the build. Passing `Some(0)` rescans from genesis; passing `None` checkpoints
-  10 blocks behind the current tip, or at genesis on shorter chains. (#884)
+  12 blocks behind the current tip, or at genesis on shorter chains. (#884)
 - `EsploraSyncConfig` and `ElectrumSyncConfig` now support `force_wallet_full_scan`. When set,
   the on-chain wallet keeps using BDK `full_scan` instead of incremental sync until a full scan
   succeeds, allowing restored wallets to rediscover funds sent to previously-unknown addresses.
@@ -97,9 +97,9 @@
   transaction.
 
 ## Bug Fixes and Improvements
-- New Bitcoin Core RPC/REST wallets default to a checkpoint 10 blocks behind the chain tip
+- New Bitcoin Core RPC/REST wallets default to a checkpoint 12 blocks behind the chain tip
   (or genesis on shorter chains), allowing reorgs within that window to be replayed. This adds
-  up to 10 blocks of initial scanning. Explicit rescan heights scan at least this window as well
+  up to 12 blocks of initial scanning. Explicit rescan heights scan at least this window as well
   as all requested history. Existing wallets are unchanged.
 - `Node::bump_channel_funding_fee` can now fee-bump a splice made with
   `Node::splice_in_with_all` without spending the anchor reserve or failing for lack of a change

@@ -29,6 +29,7 @@ use bitcoin::Network;
 use bitcoin_payment_instructions::dns_resolver::DNSHrnResolver;
 #[cfg(feature = "unified-payments")]
 use bitcoin_payment_instructions::onion_message_resolver::LDKOnionMessageDNSSECHrnResolver;
+use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::chain::{chainmonitor, BlockLocator};
 use lightning::ln::channelmanager::{self, ChainParameters, ChannelManagerReadArgs};
 use lightning::ln::msgs::{RoutingMessageHandler, SocketAddress};
@@ -121,8 +122,9 @@ use crate::{Node, NodeMetrics, PersistedNodeMetrics};
 
 const LSPS_HARDENED_CHILD_INDEX: u32 = 577;
 const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
-// Keep the initial sparse checkpoint behind the tip so reorgs within this window can be replayed.
-const WALLET_BIRTHDAY_BLOCK_BUFFER: u32 = 10;
+// Match the ancestor-history capacity of LDK's BlockLocator. Keeping the initial sparse
+// checkpoint behind the tip allows reorgs within this window to be replayed.
+const WALLET_BIRTHDAY_BLOCK_BUFFER: u32 = ANTI_REORG_DELAY * 2;
 
 #[derive(Debug, Clone)]
 enum ChainDataSourceConfig {
@@ -455,7 +457,7 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
 	#[cfg(feature = "chain-bitcoind")]
@@ -486,7 +488,7 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
 	#[cfg(feature = "chain-bitcoind")]
@@ -1133,7 +1135,7 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
 	pub fn set_chain_source_bitcoind_rpc(
@@ -1161,7 +1163,7 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints 10 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
 	pub fn set_chain_source_bitcoind_rest(
