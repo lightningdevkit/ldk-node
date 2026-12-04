@@ -10395,7 +10395,11 @@ async fn wallet_birthday_margin_survives_reorg() {
 			// Replace the entire birthday margin, keeping the checkpoint at height 50. The first
 			// replacement block pays the wallet, so skipping any replayed blocks loses funds.
 			bitcoind.client.invalidate_block(old_blocks.0[0].parse().unwrap()).unwrap();
-			bitcoind.client.generate_to_address(1, &replacement_address).unwrap();
+			let replacement_blocks =
+				bitcoind.client.generate_to_address(1, &replacement_address).unwrap();
+			let replacement_block =
+				bitcoind.client.get_block(replacement_blocks.0[0].parse().unwrap()).unwrap();
+			let replacement_txid = replacement_block.txdata[0].compute_txid();
 			bitcoind.client.generate_to_address(birthday_margin, &mining_address).unwrap();
 			if !start_before_reorg {
 				// Reload the original checkpoint, rather than choosing a new birthday at 51.
@@ -10406,12 +10410,34 @@ async fn wallet_birthday_margin_survives_reorg() {
 			}
 			node.sync_wallets().unwrap();
 			assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			assert!(
+				node.list_all_payments().iter().any(|payment| matches!(
+					payment.kind,
+					PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Confirmed { height: 51, .. },
+						..
+					} if txid == replacement_txid
+				)),
+				"replacement payment must be confirmed, REST={use_rest}, started={start_before_reorg}, rescan={rescan_height:?}"
+			);
 			node.stop().unwrap();
 			drop(node);
 			let node = build_node();
 			node.start().unwrap();
 			node.sync_wallets().unwrap();
 			assert_eq!(node.list_balances().total_onchain_balance_sats, 50 * 100_000_000);
+			assert!(
+				node.list_all_payments().iter().any(|payment| matches!(
+					payment.kind,
+					PaymentKind::Onchain {
+						txid,
+						status: ConfirmationStatus::Confirmed { height: 51, .. },
+						..
+					} if txid == replacement_txid
+				)),
+				"replacement payment must be confirmed, REST={use_rest}, started={start_before_reorg}, rescan={rescan_height:?}"
+			);
 			node.stop().unwrap();
 		}
 	}
