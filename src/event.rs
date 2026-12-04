@@ -2097,7 +2097,11 @@ where
 
 				let mut channel_override_config = None;
 
-				if self.liquidity_source.get_lsp_config(&counterparty_node_id, 2).await.is_some() {
+				// This must not depend on protocol discovery having succeeded: an LSP may open a
+				// channel for a JIT invoice we issued before our last restart. We never set the
+				// override on an accepted channel ourselves, so the fee-skimmed payment would be
+				// rejected unless the user set it via `Node::update_channel_config` in time.
+				if self.liquidity_source.is_lsps_node(&counterparty_node_id) {
 					// When we're an LSPS2 client, allow claiming underpaying HTLCs as the LSP will skim off some fee. We'll
 					// check that they don't take too much before claiming.
 					channel_override_config = Some(ChannelConfigOverrides {
