@@ -1937,23 +1937,29 @@ fn build_with_store_internal(
 						);
 						BuildError::WalletSetupFailed
 					})?;
-					let hash = runtime
-						.block_on(async {
+					let hash = match runtime.block_on(async {
+						tokio::time::timeout(
+							std::time::Duration::from_secs(
+								crate::chain::bitcoind::CHAIN_POLLING_TIMEOUT_SECS,
+							),
 							lightning_block_sync::gossip::UtxoSource::get_block_hash_by_height(
 								&utxo_source,
 								height,
-							)
-							.await
-						})
-						.map_err(|e| {
+							),
+						)
+						.await
+					}) {
+						Ok(Ok(hash)) => hash,
+						failure => {
 							log_error!(
 								logger,
 								"Failed to resolve the wallet birthday hash at height {}: {:?}",
 								height,
-								e
+								failure
 							);
-							BuildError::ChainTipFetchFailed
-						})?;
+							return Err(BuildError::ChainTipFetchFailed);
+						},
+					};
 					Some(BlockLocator::new(hash, height))
 				},
 				#[cfg(not(feature = "chain-bitcoind"))]
