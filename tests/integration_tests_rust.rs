@@ -2845,8 +2845,7 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	// Step 3: advance the chain past the original wallet birthday.
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 10).await;
 
-	// Step 4: queue both transactions before mining so they are confirmed in the same block, as
-	// exercised by the previous version of this test.
+	// Step 4: queue both transactions before mining so they are confirmed in the same block.
 	let txid_1 = bitcoind
 		.client
 		.send_to_address(&addr_1, Amount::from_sat(premine_amount_sat))
@@ -2895,8 +2894,7 @@ async fn onchain_wallet_recovery_includes_rescan_height() {
 	outside_window_node.stop().unwrap();
 	drop(outside_window_node);
 
-	// Step 6: recover from the original wallet birthday, retaining the previous test's case where
-	// both transactions are found 11 blocks after the configured rescan height.
+	// Step 6: recover from the original birthday and verify that both funding transactions are found.
 	let mut birthday_recovery_config = random_config();
 	birthday_recovery_config.node_entropy = original_node_entropy;
 	birthday_recovery_config.wallet_rescan_from_height = Some(birthday_height);
