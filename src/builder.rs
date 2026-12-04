@@ -459,6 +459,9 @@ impl NodeBuilder {
 	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	#[cfg(feature = "chain-bitcoind")]
 	pub fn set_chain_source_bitcoind_rpc(
 		&mut self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
@@ -490,6 +493,9 @@ impl NodeBuilder {
 	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	#[cfg(feature = "chain-bitcoind")]
 	pub fn set_chain_source_bitcoind_rest(
 		&mut self, rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16,
@@ -1137,6 +1143,9 @@ impl Builder {
 	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	pub fn set_chain_source_bitcoind_rpc(
 		&self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
 		wallet_rescan_from_height: Option<u32>,
@@ -1165,6 +1174,9 @@ impl Builder {
 	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
 	///   heights also scan at least this window, starting earlier if needed to include the
 	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	pub fn set_chain_source_bitcoind_rest(
 		&self, rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16,
 		rpc_user: String, rpc_password: String, wallet_rescan_from_height: Option<u32>,
