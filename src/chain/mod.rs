@@ -299,7 +299,7 @@ impl ChainSource {
 		fee_estimator: Arc<OnchainFeeEstimator>, tx_broadcaster: Arc<Broadcaster>,
 		kv_store: Arc<DynStore>, config: Arc<Config>, logger: Arc<Logger>,
 		node_metrics: Arc<PersistedNodeMetrics>,
-	) -> (Self, Option<BlockLocator>) {
+	) -> Result<(Self, BlockLocator), Error> {
 		let bitcoind_chain_source = BitcoindChainSource::new_rpc(
 			rpc_host,
 			rpc_port,
@@ -311,10 +311,10 @@ impl ChainSource {
 			Arc::clone(&logger),
 			node_metrics,
 		);
-		let best_block = bitcoind_chain_source.poll_best_block().await.ok();
+		let best_block = bitcoind_chain_source.poll_best_block().await?;
 		let kind = ChainSourceKind::Bitcoind(bitcoind_chain_source);
 		let registered_txids = Mutex::new(HashSet::new());
-		(Self { kind, registered_txids, tx_broadcaster, logger }, best_block)
+		Ok((Self { kind, registered_txids, tx_broadcaster, logger }, best_block))
 	}
 
 	#[cfg(feature = "chain-bitcoind")]
@@ -323,7 +323,7 @@ impl ChainSource {
 		fee_estimator: Arc<OnchainFeeEstimator>, tx_broadcaster: Arc<Broadcaster>,
 		kv_store: Arc<DynStore>, config: Arc<Config>, rest_client_config: BitcoindRestClientConfig,
 		logger: Arc<Logger>, node_metrics: Arc<PersistedNodeMetrics>,
-	) -> (Self, Option<BlockLocator>) {
+	) -> Result<(Self, BlockLocator), Error> {
 		let bitcoind_chain_source = BitcoindChainSource::new_rest(
 			rpc_host,
 			rpc_port,
@@ -336,10 +336,10 @@ impl ChainSource {
 			Arc::clone(&logger),
 			node_metrics,
 		);
-		let best_block = bitcoind_chain_source.poll_best_block().await.ok();
+		let best_block = bitcoind_chain_source.poll_best_block().await?;
 		let kind = ChainSourceKind::Bitcoind(bitcoind_chain_source);
 		let registered_txids = Mutex::new(HashSet::new());
-		(Self { kind, registered_txids, tx_broadcaster, logger }, best_block)
+		Ok((Self { kind, registered_txids, tx_broadcaster, logger }, best_block))
 	}
 
 	pub(crate) fn start(&self, runtime: Arc<Runtime>) -> Result<(), Error> {

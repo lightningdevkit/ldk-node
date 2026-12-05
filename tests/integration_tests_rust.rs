@@ -2988,34 +2988,115 @@ async fn build_fails_when_wallet_rescan_height_is_above_tip() {
 
 #[cfg(feature = "chain-bitcoind")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
-	// A fresh node pointed at an unreachable bitcoind RPC endpoint must not silently
-	// fall back to genesis as the wallet birthday. The build must abort cleanly so the
-	// misconfiguration surfaces immediately.
-	for rescan_height in [None, Some(0), Some(100)] {
-		let config = random_config();
-		let entropy = config.node_entropy;
+async fn build_requires_bitcoind_tip_for_existing_wallets() {
+	let mut core_config = corepc_node::Conf::default();
+	core_config.args.push("-rest");
+	let bitcoind =
+		BitcoinD::with_conf(std::env::var("BITCOIND_EXE").unwrap(), &core_config).unwrap();
+	let mining_address = bitcoind.client.new_address().unwrap();
+	bitcoind.client.generate_to_address(40, &mining_address).unwrap();
 
+	for chain_source in
+		[TestChainSource::BitcoindRpcSync(&bitcoind), TestChainSource::BitcoindRestSync(&bitcoind)]
+	{
+		let config = random_config();
+		let store = NamespaceWriteFailingStore::new("bdk_wallet");
 		setup_builder!(builder, config.node_config);
-		// Pick a localhost port that is extremely unlikely to be bound. The kernel will
-		// refuse the connection immediately so the test does not have to wait for the
-		// chain-polling timeout.
-		let unreachable_port: u16 = 1;
-		builder.set_chain_source_bitcoind_rpc(
-			"127.0.0.1".to_string(),
-			unreachable_port,
-			"user".to_string(),
-			"password".to_string(),
-			rescan_height,
+		configure_chain_source(&chain_source, &mut builder, &config);
+
+		// Build persists the wallet, but dropping the node before start leaves no ChannelManager.
+		let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+		assert_eq!(node.status().current_best_block.height, 40);
+		drop(node);
+		assert_eq!(
+			KVStore::read(&store, "", "", "manager").await.unwrap_err().kind(),
+			lightning::io::ErrorKind::NotFound
+		);
+		let chain_state = KVStore::read(&store, "bdk_wallet", "", "local_chain").await.unwrap();
+		let writes = store.write_attempts.load(Ordering::Acquire);
+
+		setup_builder!(offline_builder, config.node_config);
+		// Port zero cannot have a listening server, so the tip fetch fails immediately.
+		if matches!(&chain_source, TestChainSource::BitcoindRestSync(_)) {
+			offline_builder.set_chain_source_bitcoind_rest(
+				"127.0.0.1".into(),
+				0,
+				"127.0.0.1".into(),
+				0,
+				"user".into(),
+				"password".into(),
+				None,
+			);
+		} else {
+			offline_builder.set_chain_source_bitcoind_rpc(
+				"127.0.0.1".into(),
+				0,
+				"user".into(),
+				"password".into(),
+				None,
+			);
+		}
+		assert!(matches!(
+			offline_builder.build_with_store(config.node_entropy.into(), store.clone()),
+			Err(BuildError::ChainTipFetchFailed)
+		));
+		assert_eq!(store.write_attempts.load(Ordering::Acquire), writes);
+		assert_eq!(
+			KVStore::read(&store, "bdk_wallet", "", "local_chain").await.unwrap(),
+			chain_state
 		);
 
-		let res = builder.build(entropy.into());
-		match res {
-			Err(BuildError::ChainTipFetchFailed) => {},
-			other => panic!(
-				"expected BuildError::ChainTipFetchFailed on fresh node with unreachable bitcoind, got {:?}",
-				other.map(|_| "Ok(_)")
-			),
+		// Once the backend is reachable, retry with the same store and initialize at the tip.
+		let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+		assert_eq!(node.status().current_best_block.height, 40);
+		node.start().unwrap();
+		node.stop().unwrap();
+		drop(node);
+		assert!(!KVStore::read(&store, "", "", "manager").await.unwrap().is_empty());
+
+		// A saved ChannelManager does not exempt the node from the build-time tip requirement.
+		assert!(matches!(
+			offline_builder.build_with_store(config.node_entropy.into(), store.clone()),
+			Err(BuildError::ChainTipFetchFailed)
+		));
+		let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+		assert_eq!(node.status().current_best_block.height, 40);
+	}
+}
+
+#[cfg(feature = "chain-bitcoind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
+	let config = random_config();
+	for use_rest in [false, true] {
+		for rescan_height in [None, Some(0), Some(100)] {
+			setup_builder!(builder, config.node_config);
+			// Port zero cannot have a listening server, so the tip fetch fails immediately.
+			if use_rest {
+				builder.set_chain_source_bitcoind_rest(
+					"127.0.0.1".into(),
+					0,
+					"127.0.0.1".into(),
+					0,
+					"user".into(),
+					"password".into(),
+					rescan_height,
+				);
+			} else {
+				builder.set_chain_source_bitcoind_rpc(
+					"127.0.0.1".into(),
+					0,
+					"user".into(),
+					"password".into(),
+					rescan_height,
+				);
+			}
+			let store = NamespaceWriteFailingStore::new("bdk_wallet");
+			assert!(matches!(
+				builder.build_with_store(config.node_entropy.into(), store.clone()),
+				Err(BuildError::ChainTipFetchFailed)
+			));
+			assert_eq!(store.write_attempts.load(Ordering::Acquire), 0);
 		}
 	}
 }

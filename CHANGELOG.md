@@ -1,6 +1,9 @@
 # Pending
 
 ## Compatibility Notes
+- Building a node with a Bitcoin Core backend now requires successfully fetching the chain
+  tip, including when loading existing nodes. This prevents unintended rescans from genesis
+  after interrupted initialization. (#1276)
 - Inbound BOLT11 payments now report amounts net of any withheld LSP fee as soon as they
   become claimable, consistently with completed payments and BOLT12. Pending invoices from
   v0.7 and earlier retain invoice-based amounts, minus any recorded fee, until another payment
