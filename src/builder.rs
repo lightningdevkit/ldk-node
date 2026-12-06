@@ -2883,6 +2883,57 @@ mod tests {
 	}
 
 	#[test]
+	fn bolt11_outbound_rejects_wrong_network() {
+		use bitcoin::Network;
+		use lightning_invoice::{Bolt11InvoiceDescription, Description};
+
+		use crate::error::Error;
+		use crate::ffi::maybe_wrap;
+
+		let build = |network, seed| {
+			let mut builder = NodeBuilder::new();
+			builder.set_network(network);
+			#[cfg(not(feature = "uniffi"))]
+			let entropy = NodeEntropy::from_seed_bytes([seed; 64]);
+			#[cfg(feature = "uniffi")]
+			let entropy = NodeEntropy::from_seed_bytes(vec![seed; 64]).unwrap();
+			builder
+				.build_with_store_and_logger(
+					entropy,
+					InMemoryStore::new(),
+					Arc::new(Logger::new_log_facade()),
+				)
+				.unwrap()
+		};
+		let sender = build(Network::Regtest, 42);
+		let recipient = build(Network::Testnet, 43);
+		let description =
+			Bolt11InvoiceDescription::Direct(Description::new("test".to_owned()).unwrap());
+		let invoice = maybe_wrap(
+			recipient
+				.bolt11_payment()
+				.receive_inner(Some(10_000), &description, 600, None, None)
+				.unwrap(),
+		);
+		let outbound = sender.bolt11_payment();
+
+		// Exercise outbound validation without starting background tasks or connecting peers.
+		*sender.is_running.write().unwrap() = true;
+		let send = outbound.send(&invoice, None);
+		let send_amount = outbound.send_using_amount(&invoice, 10_000, None);
+		let underpay = outbound.send_using_amount_underpaying(&invoice, 5_000, None);
+		let probe = outbound.send_probes(&invoice, None);
+		let probe_amount = outbound.send_probes_using_amount(&invoice, 10_000, None);
+		*sender.is_running.write().unwrap() = false;
+
+		assert_eq!(send, Err(Error::InvalidNetwork));
+		assert_eq!(send_amount, Err(Error::InvalidNetwork));
+		assert_eq!(underpay, Err(Error::InvalidNetwork));
+		assert_eq!(probe, Err(Error::InvalidNetwork));
+		assert_eq!(probe_amount, Err(Error::InvalidNetwork));
+	}
+
+	#[test]
 	fn unstarted_node_rejects_live_node_apis() {
 		use std::str::FromStr;
 
