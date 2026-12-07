@@ -10,5 +10,5 @@ publish = false
 
 [dependencies]
 ldk-node = { path = "../.." }
-rusqlite = "=0.39.0"
+rusqlite = "=0.40.2"
 tokio = { version = "1.39", features = ["macros", "rt"] }

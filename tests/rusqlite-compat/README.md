@@ -30,6 +30,7 @@ setting selects MSRV-compatible versions of unrelated transitive dependencies.
 
 When changing the tested range, update both endpoints in
 `.github/workflows/rust.yml` and test each newly included release locally. The
-upper endpoint stays at 0.39.0, the newest release line of which every patch
-release compiles on Rust 1.85: 0.40.0 and 0.40.1 use `cfg_select!`, and
-releases from 0.41 onwards declare a higher `rust-version`.
+upper endpoint stays at 0.40.2, the newest release compiling on Rust 1.85:
+0.40.0 and 0.40.1 use `cfg_select!`, and releases from 0.41 onwards declare a
+higher `rust-version`. It requires libsqlite3-sys 0.38.2, which in turn is the
+newest libsqlite3-sys release compiling on Rust 1.85.
