@@ -28,6 +28,13 @@ change its direct requirement with
 and rerun the test. Restore the maximum requirement afterwards. The resolver
 setting selects MSRV-compatible versions of unrelated transitive dependencies.
 
+CI additionally tests an application without a rusqlite of its own, for which
+the resolver setting above is what selects a libsqlite3-sys release compiling
+on Rust 1.85. To run it, remove the dependency with
+`cargo +1.85.0 remove --manifest-path tests/rusqlite-compat/Cargo.toml rusqlite`
+and pass `--no-default-features` to the test command. Restore the dependency
+afterwards.
+
 When changing the tested range, update both endpoints in
 `.github/workflows/rust.yml` and test each newly included release locally. The
 upper endpoint stays at 0.40.2, the newest release compiling on Rust 1.85:

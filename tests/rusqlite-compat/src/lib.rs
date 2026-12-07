@@ -7,13 +7,13 @@
 
 #[cfg(test)]
 mod tests {
-	use ldk_node::io::sqlite_store::{
-		SqliteStore, DEFAULT_KV_TABLE_NAME, DEFAULT_SQLITE_DB_FILE_NAME,
-	};
+	use ldk_node::io::sqlite_store::SqliteStore;
+	#[cfg(feature = "application-rusqlite")]
+	use ldk_node::io::sqlite_store::{DEFAULT_KV_TABLE_NAME, DEFAULT_SQLITE_DB_FILE_NAME};
 	use ldk_node::lightning::util::persist::KVStore;
 
 	#[tokio::test]
-	async fn persists_with_the_applications_rusqlite() {
+	async fn persists_with_the_applications_sqlite() {
 		let data_dir =
 			std::env::temp_dir().join(format!("ldk-node-rusqlite-compat-{}", std::process::id()));
 		let store = SqliteStore::new(data_dir.clone(), None, None).unwrap();
@@ -24,17 +24,19 @@ mod tests {
 		assert_eq!(KVStore::read(&store, "test", "", "key").await.unwrap(), vec![42]);
 		drop(store);
 
-		let connection =
-			rusqlite::Connection::open(data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME)).unwrap();
-		let value: Vec<u8> = connection
-			.query_row(
-				&format!("SELECT value FROM {DEFAULT_KV_TABLE_NAME} WHERE key = 'key'"),
-				[],
-				|row| row.get(0),
-			)
-			.unwrap();
-		assert_eq!(value, vec![42]);
-		drop(connection);
+		#[cfg(feature = "application-rusqlite")]
+		{
+			let connection =
+				rusqlite::Connection::open(data_dir.join(DEFAULT_SQLITE_DB_FILE_NAME)).unwrap();
+			let value: Vec<u8> = connection
+				.query_row(
+					&format!("SELECT value FROM {DEFAULT_KV_TABLE_NAME} WHERE key = 'key'"),
+					[],
+					|row| row.get(0),
+				)
+				.unwrap();
+			assert_eq!(value, vec![42]);
+		}
 		std::fs::remove_dir_all(data_dir).unwrap();
 	}
 }
