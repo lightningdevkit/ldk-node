@@ -48,6 +48,12 @@
 - `BalanceDetails::spendable_onchain_balance_sats` no longer includes wallet outputs selected
   as inputs of a channel funding transaction or splice that has yet to confirm. They remain
   part of `total_onchain_balance_sats` until the transaction is seen by a wallet sync. (#1037)
+- LDK Node now installs `aws-lc-rs` as the default `rustls` `CryptoProvider`. As some of
+  its dependencies still enable `rustls`' `ring` provider, both providers may be compiled in,
+  in which case `rustls` can't pick a process-wide default on its own. Rust applications that
+  use `rustls` before building their `Node` should therefore install their preferred provider
+  via `CryptoProvider::install_default` prior to their first TLS use, as otherwise `rustls`
+  may panic.
 
 ## Feature and API updates
 - `Node::splice_out_max` withdraws the maximum available channel balance to an on-chain address.

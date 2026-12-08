@@ -23,6 +23,12 @@ rustup target add aarch64-apple-ios x86_64-apple-ios --toolchain stable
 rustup target add aarch64-apple-ios-sim --toolchain stable
 rustup target add aarch64-apple-darwin x86_64-apple-darwin --toolchain stable
 
+# Match the minimum platform versions declared in Package.swift. Otherwise
+# rustc links for its own older defaults while C dependencies are compiled for
+# the current SDK, which can leave SDK-only symbols unresolved.
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
+export MACOSX_DEPLOYMENT_TARGET=12.0
+
 # Build rust target libs
 cargo build --profile release-smaller --no-default-features --features "$UNIFFI_FEATURES" || exit 1
 cargo build --profile release-smaller --no-default-features --features "$UNIFFI_FEATURES" --target x86_64-apple-darwin || exit 1
