@@ -1971,19 +1971,7 @@ async fn startup_syncs_lightning_wallet_esplora() {
 	.await;
 }
 
-#[cfg(feature = "chain-electrum")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn startup_syncs_lightning_wallet_electrum() {
-	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
-	do_test_startup_syncs_lightning_wallet(
-		TestChainSource::Electrum(&electrsd),
-		&bitcoind,
-		&electrsd,
-	)
-	.await;
-}
-
-#[cfg(any(feature = "chain-esplora", feature = "chain-electrum"))]
+#[cfg(feature = "chain-esplora")]
 async fn do_test_startup_syncs_lightning_wallet(
 	chain_source: TestChainSource<'_>, bitcoind: &BitcoinD, electrsd: &ElectrsD,
 ) {
@@ -2147,7 +2135,6 @@ async fn failed_start_winds_down_background_tasks() {
 	// already spawned running behind a node that never came up.
 	assert!(log_writer.contains("Stopped all background tasks"));
 	assert!(log_writer.contains("Disconnected all network peers."));
-	assert!(log_writer.contains("Stopped chain sources."));
 	// The wallet-sync task only exits on the shutdown signal, so this shows a task that was
 	// still running got stopped.
 	assert!(log_writer.contains("Stopping background syncing on-chain wallet."));
@@ -2156,61 +2143,6 @@ async fn failed_start_winds_down_background_tasks() {
 	drop(squatter);
 	node.start().unwrap();
 	node.stop().unwrap();
-}
-
-// The Electrum chain source drops its runtime client - and with it the tx-sync client holding all
-// `Filter` registrations - when stopped. As `ChannelMonitor`s only register their watched
-// transactions and outputs while being loaded in `Builder::build`, nothing would re-register them
-// on the next `start`, leaving the node blind to confirmations and spends of, e.g., its funding
-// outputs. So here we assert the chain source replays its registrations across a `stop`/`start`
-// cycle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn electrum_registrations_survive_chain_source_restart() {
-	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
-	let chain_source = TestChainSource::Electrum(&electrsd);
-	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
-
-	let address_a = node_a.onchain_payment().new_address().unwrap();
-
-	let premine_amount_sat = 5_000_000;
-	premine_and_distribute_funds(
-		&bitcoind.client,
-		&electrsd.client,
-		vec![address_a],
-		Amount::from_sat(premine_amount_sat),
-	)
-	.await;
-	node_a.sync_wallets().unwrap();
-
-	// Opening the channel registers the funding transaction and output with the chain source's
-	// `Filter`. We leave it unconfirmed for now, so watching for it is still pending.
-	let funding_txo = open_channel_no_wait(&node_a, &node_b, 4_000_000, None, false).await;
-	wait_for_tx(&electrsd.client, funding_txo.txid).await;
-
-	// Restart node A repeatedly, which tears down and recreates its Electrum chain source every time.
-	// Note that the `ChannelMonitor`s are not reloaded here, so the registrations have to survive in
-	// the chain source itself, and they have to survive more than a single cycle, i.e., replaying
-	// them mustn't consume them.
-	for _ in 0..3 {
-		node_a.stop().unwrap();
-		node_a.start().unwrap();
-	}
-
-	// Reconnect eagerly rather than waiting on the background reconnection interval.
-	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
-	node_a.connect(node_b.node_id(), node_addr_b, false).unwrap();
-
-	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
-	node_a.sync_wallets().unwrap();
-	node_b.sync_wallets().unwrap();
-
-	// Node A can only learn that the funding transaction confirmed if its registrations survived
-	// the restart.
-	expect_channel_ready_event!(node_a, node_b.node_id());
-	expect_channel_ready_event!(node_b, node_a.node_id());
-
-	node_a.stop().unwrap();
-	node_b.stop().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -2722,18 +2654,12 @@ async fn onchain_wallet_force_full_scan_rediscovers_esplora_funds() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn onchain_wallet_full_scan_stop_gap_recovers_far_esplora_and_electrum_funds() {
+async fn onchain_wallet_full_scan_stop_gap_recovers_far_esplora_funds() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	premine_blocks(&bitcoind.client, &electrsd.client).await;
 
 	do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
 		TestChainSource::Esplora(&electrsd),
-		&bitcoind,
-		&electrsd,
-	)
-	.await;
-	do_onchain_wallet_full_scan_stop_gap_recovers_far_funds(
-		TestChainSource::Electrum(&electrsd),
 		&bitcoind,
 		&electrsd,
 	)
@@ -3101,13 +3027,13 @@ async fn build_aborts_on_first_startup_bitcoind_tip_fetch_failure() {
 	}
 }
 
-#[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
+#[cfg(all(feature = "chain-esplora", feature = "chain-bitcoind"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_rbf_via_mempool() {
 	run_rbf_test(false).await;
 }
 
-#[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
+#[cfg(all(feature = "chain-esplora", feature = "chain-bitcoind"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_rbf_via_direct_block_insertion() {
 	run_rbf_test(true).await;
@@ -3116,11 +3042,10 @@ async fn test_rbf_via_direct_block_insertion() {
 // `is_insert_block`:
 // - `true`: transaction is mined immediately (no mempool), testing confirmed-Tx handling.
 // - `false`: transaction stays in mempool until confirmation, testing unconfirmed-Tx handling.
-#[cfg(all(feature = "chain-esplora", feature = "chain-electrum", feature = "chain-bitcoind"))]
+#[cfg(all(feature = "chain-esplora", feature = "chain-bitcoind"))]
 async fn run_rbf_test(is_insert_block: bool) {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source_bitcoind = TestChainSource::BitcoindRpcSync(&bitcoind);
-	let chain_source_electrsd = TestChainSource::Electrum(&electrsd);
 	let chain_source_esplora = TestChainSource::Esplora(&electrsd);
 
 	macro_rules! config_node {
@@ -3130,11 +3055,7 @@ async fn run_rbf_test(is_insert_block: bool) {
 			node
 		}};
 	}
-	let nodes = vec![
-		config_node!(chain_source_electrsd),
-		config_node!(chain_source_bitcoind),
-		config_node!(chain_source_esplora),
-	];
+	let nodes = vec![config_node!(chain_source_bitcoind), config_node!(chain_source_esplora)];
 
 	let (bitcoind, electrs) = (&bitcoind.client, &electrsd.client);
 	premine_blocks(bitcoind, electrs).await;

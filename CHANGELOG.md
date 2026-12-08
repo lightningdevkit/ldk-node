@@ -54,6 +54,10 @@
   use `rustls` before building their `Node` should therefore install their preferred provider
   via `CryptoProvider::install_default` prior to their first TLS use, as otherwise `rustls`
   may panic.
+- Support for sourcing chain data from Electrum servers has been removed. The `chain-electrum`
+  feature, `Builder::set_chain_source_electrum`, and `ElectrumSyncConfig` are gone, and nodes
+  previously syncing via Electrum need to be configured with an Esplora or Bitcoin Core chain
+  source instead.
 
 ## Feature and API updates
 - `Node::splice_out_max` withdraws the maximum available channel balance to an on-chain address.
@@ -85,7 +89,7 @@
   is unavailable but the wallet birthday height is known. Existing wallets are not rewound, and
   future heights fail the build. Passing `Some(0)` rescans from genesis; passing `None` checkpoints
   12 blocks behind the current tip, or at genesis on shorter chains. (#884, #1274)
-- `EsploraSyncConfig` and `ElectrumSyncConfig` now support `force_wallet_full_scan`. When set,
+- `EsploraSyncConfig` now supports `force_wallet_full_scan`. When set,
   the on-chain wallet keeps using BDK `full_scan` instead of incremental sync until a full scan
   succeeds, allowing restored wallets to rediscover funds sent to previously-unknown addresses.
 - The `ChannelDetails` returned by `Node::list_channels` now exposes the negotiated

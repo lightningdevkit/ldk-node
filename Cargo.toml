@@ -30,7 +30,6 @@ panic = 'abort'     # Abort on panic
 [features]
 default = [
 	"chain-esplora",
-	"chain-electrum",
 	"chain-bitcoind",
 	"storage-sqlite-bundled",
 	"storage-filesystem",
@@ -44,12 +43,6 @@ chain-esplora = [
 	"dep:lightning-transaction-sync",
 	"lightning-transaction-sync/esplora-async-https",
 	"lightning-transaction-sync/time",
-]
-chain-electrum = [
-	"dep:bdk_electrum",
-	"dep:electrum-client",
-	"dep:lightning-transaction-sync",
-	"lightning-transaction-sync/electrum-rustls",
 ]
 chain-bitcoind = ["dep:lightning-block-sync"]
 storage-sqlite = ["dep:sqlite-thin"]
@@ -67,7 +60,6 @@ uniffi = ["dep:uniffi"]
 uniffi-default = [
 	"uniffi",
 	"chain-esplora",
-	"chain-electrum",
 	"storage-sqlite-bundled",
 	"storage-vss",
 	"unified-payments",
@@ -82,7 +74,7 @@ uniffi-default = [
 #lightning-background-processor = { version = "0.2.0" }
 #lightning-rapid-gossip-sync = { version = "0.2.0" }
 #lightning-block-sync = { version = "0.2.0", features = ["rest-client", "rpc-client", "tokio"] }
-#lightning-transaction-sync = { version = "0.2.0", features = ["esplora-async-https", "time", "electrum-rustls"] }
+#lightning-transaction-sync = { version = "0.2.0", features = ["esplora-async-https", "time"] }
 #lightning-liquidity = { version = "0.2.0", features = ["std"] }
 #lightning-macros = { version = "0.2.0" }
 #lightning-dns-resolver = { version = "0.3.0" }
@@ -102,7 +94,6 @@ lightning-dns-resolver = { git = "https://github.com/lightningdevkit/rust-lightn
 
 bdk_chain = { version = "0.23.3", default-features = false, features = ["std"] }
 bdk_esplora = { version = "0.22.2", default-features = false, features = ["async-https-rustls", "tokio"], optional = true }
-bdk_electrum = { version = "0.24.0", default-features = false, features = ["use-rustls"], optional = true }
 bdk_wallet = { version = "3.2.0", default-features = false, features = ["std", "keys-bip39"]}
 
 bitreq = { version = "0.3", default-features = false, features = ["async-https", "json-using-serde"] }
@@ -118,7 +109,6 @@ tokio = { version = "1.39", default-features = false, features = [ "rt-multi-thr
 tokio-util = { version = "0.7.10", default-features = false, features = ["rt"] }
 esplora-client = { version = "0.12", default-features = false, features = ["tokio", "async-https-rustls"], optional = true }
 ldk-esplora-client = { package = "esplora-client", version = "0.13", default-features = false, features = ["tokio", "async-https-rustls"], optional = true }
-electrum-client = { version = "0.25.2", default-features = false, features = ["proxy", "use-rustls"], optional = true }
 libc = "0.2"
 uniffi = { version = "0.29.5", features = ["build"], optional = true }
 serde = { version = "1.0.210", default-features = false, features = ["std", "derive"] }

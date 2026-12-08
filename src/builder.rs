@@ -60,10 +60,9 @@ use crate::chain::ChainSource;
 use crate::config::BitcoindRestClientConfig;
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole, Config,
-	ElectrumSyncConfig, EsploraSyncConfig, HRNResolverConfig, TorConfig,
-	CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT,
-	DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY,
-	PAYMENT_CACHE_WARMUP_COUNT,
+	EsploraSyncConfig, HRNResolverConfig, TorConfig, CHANNEL_TX_FACTS_CACHE_CAPACITY,
+	CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
+	DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT,
 };
 use crate::connection::ConnectionManager;
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
@@ -134,8 +133,6 @@ enum ChainDataSourceConfig {
 		headers: HashMap<String, String>,
 		sync_config: Option<EsploraSyncConfig>,
 	},
-	#[cfg(feature = "chain-electrum")]
-	Electrum { server_url: String, sync_config: Option<ElectrumSyncConfig> },
 	#[cfg(feature = "chain-bitcoind")]
 	Bitcoind {
 		rpc_host: String,
@@ -426,19 +423,6 @@ impl NodeBuilder {
 	) -> &mut Self {
 		self.chain_data_source_config =
 			Some(ChainDataSourceConfig::Esplora { server_url, headers, sync_config });
-		self
-	}
-
-	/// Configures the [`Node`] instance to source its chain data from the given Electrum server.
-	///
-	/// If no `sync_config` is given, default values are used. See [`ElectrumSyncConfig`] for more
-	/// information.
-	#[cfg(feature = "chain-electrum")]
-	pub fn set_chain_source_electrum(
-		&mut self, server_url: String, sync_config: Option<ElectrumSyncConfig>,
-	) -> &mut Self {
-		self.chain_data_source_config =
-			Some(ChainDataSourceConfig::Electrum { server_url, sync_config });
 		self
 	}
 
@@ -1109,20 +1093,6 @@ impl Builder {
 	}
 }
 
-#[cfg(all(feature = "uniffi", feature = "chain-electrum"))]
-#[uniffi::export]
-impl Builder {
-	/// Configures the [`Node`] instance to source its chain data from the given Electrum server.
-	///
-	/// If no `sync_config` is given, default values are used. See [`ElectrumSyncConfig`] for more
-	/// information.
-	pub fn set_chain_source_electrum(
-		&self, server_url: String, sync_config: Option<ElectrumSyncConfig>,
-	) {
-		self.inner.write().expect("lock").set_chain_source_electrum(server_url, sync_config);
-	}
-}
-
 #[cfg(all(feature = "uniffi", feature = "chain-bitcoind"))]
 #[uniffi::export]
 impl Builder {
@@ -1710,20 +1680,6 @@ fn build_with_store_internal(
 				Arc::clone(&node_metrics),
 			)
 			.map_err(|()| BuildError::ChainSourceSetupFailed)?
-		},
-		#[cfg(feature = "chain-electrum")]
-		Some(ChainDataSourceConfig::Electrum { server_url, sync_config }) => {
-			let sync_config = sync_config.unwrap_or(ElectrumSyncConfig::default());
-			ChainSource::new_electrum(
-				server_url.clone(),
-				sync_config,
-				Arc::clone(&fee_estimator),
-				Arc::clone(&tx_broadcaster),
-				Arc::clone(&kv_store),
-				Arc::clone(&config),
-				Arc::clone(&logger),
-				Arc::clone(&node_metrics),
-			)
 		},
 		#[cfg(feature = "chain-bitcoind")]
 		Some(ChainDataSourceConfig::Bitcoind {

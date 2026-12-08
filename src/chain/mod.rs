@@ -7,8 +7,6 @@
 
 #[cfg(feature = "chain-bitcoind")]
 pub(crate) mod bitcoind;
-#[cfg(feature = "chain-electrum")]
-mod electrum;
 #[cfg(feature = "chain-esplora")]
 mod esplora;
 
@@ -25,21 +23,16 @@ use lightning::chain::{BlockLocator, Filter};
 
 #[cfg(feature = "chain-bitcoind")]
 use crate::chain::bitcoind::{BitcoindChainSource, UtxoSourceClient};
-#[cfg(feature = "chain-electrum")]
-use crate::chain::electrum::ElectrumChainSource;
 #[cfg(feature = "chain-esplora")]
 use crate::chain::esplora::EsploraChainSource;
 #[cfg(feature = "chain-bitcoind")]
 use crate::config::BitcoindRestClientConfig;
-#[cfg(feature = "chain-electrum")]
-use crate::config::ElectrumSyncConfig;
 #[cfg(feature = "chain-esplora")]
 use crate::config::EsploraSyncConfig;
 use crate::config::{BackgroundSyncConfig, Config, WALLET_SYNC_INTERVAL_MINIMUM_SECS};
 use crate::fee_estimator::OnchainFeeEstimator;
 use crate::logger::{log_debug, log_info, log_trace, LdkLogger, Logger};
 use crate::payment::NodeOffersMessageHandler;
-use crate::runtime::Runtime;
 use crate::tx_broadcaster::BroadcastPackage;
 use crate::types::{Broadcaster, ChainMonitor, ChannelManager, DynStore, Sweeper, Wallet};
 use crate::{Error, PersistedNodeMetrics};
@@ -157,8 +150,6 @@ pub(crate) struct ChainSource {
 enum ChainSourceKind {
 	#[cfg(feature = "chain-esplora")]
 	Esplora(EsploraChainSource),
-	#[cfg(feature = "chain-electrum")]
-	Electrum(ElectrumChainSource),
 	#[cfg(feature = "chain-bitcoind")]
 	Bitcoind(BitcoindChainSource),
 }
@@ -272,27 +263,6 @@ impl ChainSource {
 		Ok((Self { kind, registered_txids, tx_broadcaster, logger }, None))
 	}
 
-	#[cfg(feature = "chain-electrum")]
-	pub(crate) fn new_electrum(
-		server_url: String, sync_config: ElectrumSyncConfig,
-		fee_estimator: Arc<OnchainFeeEstimator>, tx_broadcaster: Arc<Broadcaster>,
-		kv_store: Arc<DynStore>, config: Arc<Config>, logger: Arc<Logger>,
-		node_metrics: Arc<PersistedNodeMetrics>,
-	) -> (Self, Option<BlockLocator>) {
-		let electrum_chain_source = ElectrumChainSource::new(
-			server_url,
-			sync_config,
-			fee_estimator,
-			kv_store,
-			config,
-			Arc::clone(&logger),
-			node_metrics,
-		);
-		let kind = ChainSourceKind::Electrum(electrum_chain_source);
-		let registered_txids = Mutex::new(HashSet::new());
-		(Self { kind, registered_txids, tx_broadcaster, logger }, None)
-	}
-
 	#[cfg(feature = "chain-bitcoind")]
 	pub(crate) async fn new_bitcoind_rpc(
 		rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
@@ -342,38 +312,6 @@ impl ChainSource {
 		Ok((Self { kind, registered_txids, tx_broadcaster, logger }, best_block))
 	}
 
-	pub(crate) fn start(&self, runtime: Arc<Runtime>) -> Result<(), Error> {
-		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.start(runtime)?,
-			_ => {
-				// Nothing to do for other chain sources.
-			},
-		}
-		Ok(())
-	}
-
-	pub(crate) fn stop(&self) {
-		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.stop(),
-			_ => {
-				// Nothing to do for other chain sources.
-			},
-		}
-	}
-
-	pub(crate) fn begin_shutdown(&self) {
-		match &self.kind {
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => electrum_chain_source.begin_shutdown(),
-			_ => {
-				// Other chain sources don't leave synchronous callbacks running after their
-				// driving future is cancelled.
-			},
-		}
-	}
-
 	#[cfg(feature = "chain-bitcoind")]
 	pub(crate) fn as_utxo_source(&self) -> Option<UtxoSourceClient> {
 		match &self.kind {
@@ -392,8 +330,6 @@ impl ChainSource {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(_) => true,
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum { .. } => true,
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind { .. } => false,
 		}
@@ -442,17 +378,6 @@ impl ChainSource {
 					)
 					.await
 			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(source) => {
-				source
-					.sync_lightning_wallet(
-						channel_manager,
-						offers_message_handler,
-						chain_monitor,
-						output_sweeper,
-					)
-					.await
-			},
 		}
 	}
 
@@ -467,31 +392,6 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				if let Some(background_sync_config) =
 					esplora_chain_source.sync_config.background_sync_config.as_ref()
-				{
-					self.start_tx_based_sync_loop(
-						stop_sync_receiver,
-						onchain_wallet,
-						channel_manager,
-						offers_message_handler,
-						chain_monitor,
-						output_sweeper,
-						background_sync_config,
-						Arc::clone(&self.logger),
-					)
-					.await
-				} else {
-					// Background syncing is disabled
-					log_info!(
-						self.logger,
-						"Background syncing is disabled. Manual syncing required for onchain wallet, lightning wallet, and fee rate updates.",
-					);
-					return;
-				}
-			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				if let Some(background_sync_config) =
-					electrum_chain_source.sync_config.background_sync_config.as_ref()
 				{
 					self.start_tx_based_sync_loop(
 						stop_sync_receiver,
@@ -590,8 +490,7 @@ impl ChainSource {
 		}
 	}
 
-	// Synchronize the onchain wallet via transaction-based protocols (i.e., Esplora, Electrum,
-	// etc.)
+	// Synchronize the onchain wallet via transaction-based protocols (i.e., Esplora)
 	pub(crate) async fn sync_onchain_wallet(
 		&self, onchain_wallet: Arc<Wallet>,
 	) -> Result<(), Error> {
@@ -599,10 +498,6 @@ impl ChainSource {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.sync_onchain_wallet(onchain_wallet).await
-			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.sync_onchain_wallet(onchain_wallet).await
 			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind { .. } => {
@@ -613,8 +508,7 @@ impl ChainSource {
 		}
 	}
 
-	// Synchronize the Lightning wallet via transaction-based protocols (i.e., Esplora, Electrum,
-	// etc.)
+	// Synchronize the Lightning wallet via transaction-based protocols (i.e., Esplora)
 	pub(crate) async fn sync_lightning_wallet(
 		&self, channel_manager: Arc<ChannelManager>,
 		offers_message_handler: Arc<NodeOffersMessageHandler>, chain_monitor: Arc<ChainMonitor>,
@@ -624,17 +518,6 @@ impl ChainSource {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source
-					.sync_lightning_wallet(
-						channel_manager,
-						offers_message_handler,
-						chain_monitor,
-						output_sweeper,
-					)
-					.await
-			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source
 					.sync_lightning_wallet(
 						channel_manager,
 						offers_message_handler,
@@ -673,12 +556,6 @@ impl ChainSource {
 				// `sync_onchain_wallet` and `sync_lightning_wallet`. So nothing to do here.
 				unreachable!("Listeners will be synced via transction-based syncing")
 			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum { .. } => {
-				// In Electrum mode we sync lightning and onchain wallets via
-				// `sync_onchain_wallet` and `sync_lightning_wallet`. So nothing to do here.
-				unreachable!("Listeners will be synced via transction-based syncing")
-			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
 				bitcoind_chain_source
@@ -700,10 +577,6 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.update_fee_rate_estimates().await
 			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.update_fee_rate_estimates().await
-			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
 				bitcoind_chain_source.update_fee_rate_estimates().await
@@ -723,10 +596,6 @@ impl ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.validate_zero_fee_commitments_support().await
 			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.validate_zero_fee_commitments_support().await
-			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
 				bitcoind_chain_source.validate_zero_fee_commitments_support().await
@@ -742,10 +611,6 @@ impl ChainSource {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.process_transaction_broadcast(package).await
-			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.process_transaction_broadcast(package).await
 			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind(bitcoind_chain_source) => {
@@ -784,10 +649,6 @@ impl Filter for ChainSource {
 			ChainSourceKind::Esplora(esplora_chain_source) => {
 				esplora_chain_source.register_tx(txid, script_pubkey)
 			},
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.register_tx(txid, script_pubkey)
-			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind { .. } => (),
 		}
@@ -796,10 +657,6 @@ impl Filter for ChainSource {
 		match &self.kind {
 			#[cfg(feature = "chain-esplora")]
 			ChainSourceKind::Esplora(esplora_chain_source) => esplora_chain_source.register_output(output),
-			#[cfg(feature = "chain-electrum")]
-			ChainSourceKind::Electrum(electrum_chain_source) => {
-				electrum_chain_source.register_output(output)
-			},
 			#[cfg(feature = "chain-bitcoind")]
 			ChainSourceKind::Bitcoind { .. } => (),
 		}

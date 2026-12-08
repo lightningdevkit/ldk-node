@@ -102,10 +102,6 @@ impl SortedTransactions {
 
 		SortedTransactions(txs)
 	}
-
-	pub(crate) fn into_inner(self) -> Vec<Transaction> {
-		self.0
-	}
 }
 
 impl Deref for SortedTransactions {
