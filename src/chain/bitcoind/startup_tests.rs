@@ -29,11 +29,11 @@ use lightning_block_sync::{
 	BlockSourceResult,
 };
 
-use super::synchronize_chain_listeners;
+use super::{synchronize_chain_listeners, BitcoindChainSource};
 use crate::builder::NodeBuilder;
+use crate::chain::{ChainSource, ChainSourceKind};
 use crate::entropy::NodeEntropy;
 use crate::io::test_utils::InMemoryStore;
-use crate::types::DynStoreRef;
 use crate::{Config, Error};
 
 struct ForkedBlockSource {
@@ -131,19 +131,26 @@ fn startup_fails_if_bitcoind_sync_fails() {
 	#[cfg(feature = "uniffi")]
 	let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
 
-	// Persist a wallet first so the Core-backed build does not require fetching a
-	// birthday from the unavailable backend. This leaves startup responsible for sync.
-	let initialized_node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
-	let store = DynStoreRef(Arc::clone(&initialized_node.kv_store));
-	drop(initialized_node);
-	builder.set_chain_source_bitcoind_rpc(
+	let mut node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+	// Inject an unreachable Core source after construction to exercise startup failure
+	// independently of the builder's tip-fetch requirement.
+	let source = BitcoindChainSource::new_rpc(
 		"127.0.0.1".to_owned(),
 		0,
 		"test".to_owned(),
 		"test".to_owned(),
-		None,
+		Arc::clone(&node.fee_estimator),
+		Arc::clone(&node.kv_store),
+		Arc::clone(&node.config),
+		Arc::clone(&node.logger),
+		Arc::clone(&node.node_metrics),
 	);
-	let node = builder.build_with_store(entropy, store).unwrap();
+	node.chain_source = Arc::new(ChainSource {
+		kind: ChainSourceKind::Bitcoind(source),
+		registered_txids: Default::default(),
+		tx_broadcaster: Arc::clone(&node.tx_broadcaster),
+		logger: Arc::clone(&node.logger),
+	});
 
 	// Testnet tolerates unavailable fee estimates, so this failure must come from
 	// initial chain synchronization. Port zero cannot have a listening RPC server.

@@ -237,11 +237,8 @@ pub enum BuildError {
 	AsyncPaymentsConfigMismatch,
 	/// An attempt to setup a DNS Resolver failed.
 	DNSResolverSetupFailed,
-	/// We failed to fetch the current tip hash or the wallet birthday hash on first startup.
-	///
-	/// Returned when a fresh node's Bitcoin Core RPC or REST chain source fails to provide the
-	/// current tip hash or the wallet birthday hash. Falling back to genesis would silently
-	/// force a full-history rescan on the next successful startup, so we abort instead.
+	/// We failed to fetch the current tip hash or the wallet birthday hash from the configured
+	/// Bitcoin Core backend.
 	ChainTipFetchFailed,
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
@@ -286,7 +283,7 @@ impl fmt::Display for BuildError {
 			Self::ChainTipFetchFailed => {
 				write!(
 					f,
-					"Failed to fetch the current tip hash or the wallet birthday hash on first startup. Verify the chain data source is reachable and correctly configured."
+					"Failed to fetch the current tip hash or the wallet birthday hash. Verify the chain data source is reachable and correctly configured."
 				)
 			},
 			Self::WalletRescanHeightTooHigh => {
@@ -1768,7 +1765,12 @@ fn build_with_store_internal(
 				)
 				.await
 			}),
-		},
+		}
+		.map(|(chain_source, chain_tip)| (chain_source, Some(chain_tip)))
+		.map_err(|e| {
+			log_error!(logger, "Failed to fetch Bitcoin Core chain tip: {}", e);
+			BuildError::ChainTipFetchFailed
+		})?,
 
 		#[cfg(feature = "chain-esplora")]
 		None => {
@@ -1872,28 +1874,6 @@ fn build_with_store_internal(
 			wallet
 		},
 		None => {
-			// Guard against silently setting the wallet birthday to genesis on a fresh node:
-			// if we are creating a new wallet but failed to learn the current chain tip from
-			// a Bitcoin Core RPC/REST backend, we'd otherwise persist fresh wallet state
-			// pinned at height 0 and force a full-history rescan once the backend comes back.
-			// Explicit rescan heights also need the tip to enforce the birthday margin.
-			// Abort cleanly instead so the misconfiguration surfaces on the first startup.
-			// Esplora/Electrum backends currently never return a tip at build time, so they
-			// retain their existing behavior.
-			#[cfg(feature = "chain-bitcoind")]
-			let uses_bitcoind =
-				matches!(chain_data_source_config, Some(ChainDataSourceConfig::Bitcoind { .. }));
-			#[cfg(not(feature = "chain-bitcoind"))]
-			let uses_bitcoind = false;
-
-			if chain_tip_opt.is_none() && uses_bitcoind {
-				log_error!(
-					logger,
-					"Failed to determine chain tip on first startup. Aborting to avoid pinning the wallet birthday to genesis."
-				);
-				return Err(BuildError::ChainTipFetchFailed);
-			}
-
 			// We hold off on persisting the wallet until its initial checkpoint is in place, as
 			// a wallet persisted without it would reload at genesis.
 			let mut wallet = BdkWallet::create(descriptor.clone(), change_descriptor.clone())
