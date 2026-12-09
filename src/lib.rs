@@ -81,11 +81,7 @@
 #![allow(ellipsis_inclusive_range_patterns)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(not(any(
-	feature = "chain-esplora",
-	feature = "chain-electrum",
-	feature = "chain-bitcoind"
-)))]
+#[cfg(not(any(feature = "chain-esplora", feature = "chain-bitcoind")))]
 compile_error!("at least one chain source feature must be enabled");
 
 mod balance;
@@ -332,12 +328,6 @@ impl Node {
 		);
 
 		self.runtime.allow_cancellable_background_task_spawns();
-
-		// Start up any runtime-dependant chain sources (e.g. Electrum)
-		self.chain_source.start(Arc::clone(&self.runtime)).map_err(|e| {
-			log_error!(self.logger, "Failed to start chain syncing: {}", e);
-			e
-		})?;
 
 		let manager_owns_any_0fc_channels =
 			self.channel_manager.list_channels().into_iter().any(|channel| {
@@ -989,10 +979,6 @@ impl Node {
 	/// some of the background tasks below were never spawned and the shutdown signals accordingly
 	/// find no receivers.
 	fn shutdown(&self) {
-		// Prevent blocking Electrum syncs from making any further callbacks before persistence
-		// tasks stop accepting work.
-		self.chain_source.begin_shutdown();
-
 		// Stop background tasks.
 		match self.stop_sender.send(()) {
 			Ok(()) => log_trace!(self.logger, "Sent shutdown signal to background tasks."),
@@ -1008,10 +994,6 @@ impl Node {
 
 		// Wait until non-cancellable background tasks (mod LDK's background processor) are done.
 		self.runtime.wait_on_background_tasks();
-
-		// Stop any runtime-dependant chain sources.
-		self.chain_source.stop();
-		log_debug!(self.logger, "Stopped chain sources.");
 
 		// Stop the background processor.
 		match self.background_processor_stop_sender.send(()) {

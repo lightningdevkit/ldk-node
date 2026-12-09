@@ -21,7 +21,7 @@ LDK-Node is a self-custodial Lightning Network node library built on top of **LD
 | `Node` | `src/lib.rs` | Central abstraction containing all subsystems; entry point for API |
 | `Builder` | `src/builder.rs` | Fluent configuration interface for constructing `Node` instances |
 | `Wallet` | `src/wallet/` | BDK-based on-chain wallet with SQLite persistence |
-| `ChainSource` | `src/chain/` | Chain data abstraction (Esplora, Electrum, Bitcoin Core) |
+| `ChainSource` | `src/chain/` | Chain data abstraction (Esplora, Bitcoin Core) |
 | `EventHandler` | `src/event.rs` | Translates LDK events to user-facing `Node` events |
 | `PaymentStore` | `src/payment/store.rs` | Persistent payment tracking with status and metadata |
 
@@ -50,7 +50,7 @@ LDK-Node is a self-custodial Lightning Network node library built on top of **LD
 
 ### Lifecycle
 
-**Startup (`node.start()`)**: Acquires lock → starts chain source → updates fee rates → spawns background sync tasks → sets up gossip/listeners/peer reconnection → starts event processor → marks running
+**Startup (`node.start()`)**: Acquires lock → updates fee rates → synchronizes Lightning chain state → spawns background sync tasks → sets up gossip/listeners/peer reconnection → starts event processor → marks running
 
 **Shutdown (`node.stop()`)**: Acquires lock → signals stop → aborts cancellable tasks → waits for background tasks → disconnects peers → persists final state
 

@@ -287,7 +287,7 @@ impl From<BdkChainCalculateFeeError> for Error {
 	}
 }
 
-#[cfg(any(feature = "chain-esplora", feature = "chain-electrum"))]
+#[cfg(feature = "chain-esplora")]
 impl From<lightning_transaction_sync::TxSyncError> for Error {
 	fn from(_e: lightning_transaction_sync::TxSyncError) -> Self {
 		Self::TxSyncFailed

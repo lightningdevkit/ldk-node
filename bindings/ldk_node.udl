@@ -6,8 +6,6 @@ typedef dictionary Config;
 
 typedef dictionary EsploraSyncConfig;
 
-typedef dictionary ElectrumSyncConfig;
-
 typedef dictionary TorConfig;
 
 typedef enum ForwardedPaymentTrackingMode;

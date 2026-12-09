@@ -123,7 +123,7 @@ pub(crate) const CHANNEL_TX_FACTS_MAX_RECORDS: usize = 100_000;
 // count that walk maintains can get.
 pub(crate) const CHANNEL_TX_FACTS_PRUNE_PAGES_PER_TIP: usize = 4;
 
-// The default {Esplora,Electrum} client timeout we're using.
+// The default Esplora client timeout we're using.
 const DEFAULT_PER_REQUEST_TIMEOUT_SECS: u8 = 10;
 
 /// The default log level.
@@ -674,7 +674,7 @@ pub struct SyncTimeoutsConfig {
 	pub fee_rate_cache_update_timeout_secs: u64,
 	/// The timeout after which we abort broadcasting a transaction.
 	pub tx_broadcast_timeout_secs: u64,
-	/// The per-request timeout after which we abort a single Electrum or Esplora API request.
+	/// The per-request timeout after which we abort a single Esplora API request.
 	pub per_request_timeout_secs: u8,
 }
 
@@ -741,57 +741,6 @@ impl Default for EsploraSyncConfig {
 	}
 }
 
-/// Configuration for syncing with an Electrum backend.
-///
-/// Background syncing is enabled by default, using the default values specified in
-/// [`BackgroundSyncConfig`].
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
-pub struct ElectrumSyncConfig {
-	/// Background sync configuration.
-	///
-	/// If set to `None`, background syncing will be disabled. Users will need to manually
-	/// sync via [`Node::sync_wallets`] for the wallets and fee rate updates.
-	///
-	/// [`Node::sync_wallets`]: crate::Node::sync_wallets
-	pub background_sync_config: Option<BackgroundSyncConfig>,
-	/// Sync timeouts configuration.
-	pub timeouts_config: SyncTimeoutsConfig,
-	/// The stop gap used for BDK full scans of the on-chain wallet.
-	///
-	/// A full scan for each keychain stops after this many consecutive script pubkeys
-	/// with no associated transactions. This value is only used for BDK `full_scan`
-	/// calls, which ldk-node performs on the first on-chain wallet sync or when
-	/// [`Self::force_wallet_full_scan`] is set. Incremental BDK `sync` calls do not use it.
-	///
-	/// **Default:** 20 ([`DEFAULT_FULL_SCAN_STOP_GAP`])
-	///
-	/// **Allowed values:** 1 ([`MIN_FULL_SCAN_STOP_GAP`]) to 1000
-	/// ([`MAX_FULL_SCAN_STOP_GAP`]), inclusive. Values outside this range will be clamped to the
-	/// nearest bound and a warning will be logged when the full scan runs.
-	///
-	/// **Note:** Large values can cause many Electrum requests, hit server rate limits,
-	/// take a long time to complete, or cause syncs to fail with
-	/// [`SyncTimeoutsConfig::onchain_wallet_sync_timeout_secs`].
-	pub full_scan_stop_gap: u32,
-	/// Whether to force BDK full scans until one succeeds.
-	///
-	/// This can be useful when restoring a wallet from seed on a node that has already synced
-	/// before, but may be missing funds sent to previously-unknown addresses.
-	pub force_wallet_full_scan: bool,
-}
-
-impl Default for ElectrumSyncConfig {
-	fn default() -> Self {
-		Self {
-			background_sync_config: Some(BackgroundSyncConfig::default()),
-			timeouts_config: SyncTimeoutsConfig::default(),
-			full_scan_stop_gap: DEFAULT_FULL_SCAN_STOP_GAP,
-			force_wallet_full_scan: false,
-		}
-	}
-}
-
 pub(crate) fn clamp_full_scan_stop_gap(full_scan_stop_gap: u32) -> u32 {
 	full_scan_stop_gap.clamp(MIN_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP)
 }
@@ -822,7 +771,7 @@ pub struct BitcoindRestClientConfig {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct TorConfig {
 	/// Tor daemon SOCKS proxy address. Only connections to OnionV3 peers will be made
-	/// via this proxy; other connections (IPv4 peers, Electrum server) will not be
+	/// via this proxy; other connections (IPv4 peers, chain data sources) will not be
 	/// routed over Tor.
 	pub proxy_address: SocketAddress,
 }
@@ -965,8 +914,8 @@ mod tests {
 
 	use super::{
 		clamp_full_scan_stop_gap, default_user_config, may_announce_channel, AnnounceError, Config,
-		ElectrumSyncConfig, EsploraSyncConfig, NodeAlias, SocketAddress,
-		DEFAULT_FULL_SCAN_STOP_GAP, MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
+		EsploraSyncConfig, NodeAlias, SocketAddress, DEFAULT_FULL_SCAN_STOP_GAP,
+		MAX_FULL_SCAN_STOP_GAP, MIN_FULL_SCAN_STOP_GAP,
 	};
 
 	#[test]
@@ -1049,7 +998,6 @@ mod tests {
 	#[test]
 	fn full_scan_stop_gap_defaults() {
 		assert_eq!(EsploraSyncConfig::default().full_scan_stop_gap, DEFAULT_FULL_SCAN_STOP_GAP);
-		assert_eq!(ElectrumSyncConfig::default().full_scan_stop_gap, DEFAULT_FULL_SCAN_STOP_GAP);
 	}
 
 	#[test]
