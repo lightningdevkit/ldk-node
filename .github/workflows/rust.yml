@@ -12,8 +12,9 @@ jobs:
     timeout-minutes: 30
     strategy:
       matrix:
-        # Keep these endpoints in sync with the supported range in Cargo.toml.
-        rusqlite: ["0.31.0", "0.39.0"]
+        # The oldest release sqlite-thin can share a libsqlite3-sys with, the newest
+        # release compiling on our MSRV, and an application without a rusqlite of its own.
+        rusqlite: ["0.31.0", "0.40.2", "none"]
     env:
       CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
     steps:
@@ -24,8 +25,13 @@ jobs:
         run: |
           export CARGO_TARGET_DIR=$(mktemp -d /tmp/cargo-target-ldk-node-rusqlite-XXXXXX)
           trap 'rm -rf "$CARGO_TARGET_DIR"' EXIT
-          cargo +1.85.0 add --manifest-path tests/rusqlite-compat/Cargo.toml rusqlite@=${{ matrix.rusqlite }}
-          cargo +1.85.0 test --manifest-path tests/rusqlite-compat/Cargo.toml
+          if [ "${{ matrix.rusqlite }}" = "none" ]; then
+            cargo +1.85.0 remove --manifest-path tests/rusqlite-compat/Cargo.toml rusqlite
+            cargo +1.85.0 test --manifest-path tests/rusqlite-compat/Cargo.toml --no-default-features
+          else
+            cargo +1.85.0 add --manifest-path tests/rusqlite-compat/Cargo.toml rusqlite@=${{ matrix.rusqlite }}
+            cargo +1.85.0 test --manifest-path tests/rusqlite-compat/Cargo.toml
+          fi
 
   build:
     timeout-minutes: 120

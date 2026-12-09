@@ -8,7 +8,13 @@ publish = false
 # Resolve as a downstream application, without LDK Node's legacy test dependencies.
 [workspace]
 
+[features]
+default = ["application-rusqlite"]
+# Reads the database back through the application's own rusqlite. Disable it after removing the
+# rusqlite dependency to resolve as an application depending on LDK Node only.
+application-rusqlite = []
+
 [dependencies]
 ldk-node = { path = "../.." }
-rusqlite = "=0.39.0"
+rusqlite = "=0.40.2"
 tokio = { version = "1.39", features = ["macros", "rt"] }
