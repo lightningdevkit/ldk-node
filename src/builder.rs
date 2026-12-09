@@ -824,7 +824,7 @@ impl NodeBuilder {
 		let mut storage_dir_path: PathBuf = self.config.storage_dir_path.clone().into();
 		storage_dir_path.push("fs_store");
 
-		let kv_store = runtime.block_on(open_or_migrate_fs_store(storage_dir_path))?;
+		let kv_store = runtime.block_on(open_or_migrate_fs_store(storage_dir_path, &logger))?;
 		self.build_with_store_runtime_and_logger(node_entropy, kv_store, runtime, logger)
 	}
 
