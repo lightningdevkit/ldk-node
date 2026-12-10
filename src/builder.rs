@@ -29,6 +29,7 @@ use bitcoin::Network;
 use bitcoin_payment_instructions::dns_resolver::DNSHrnResolver;
 #[cfg(feature = "unified-payments")]
 use bitcoin_payment_instructions::onion_message_resolver::LDKOnionMessageDNSSECHrnResolver;
+use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::chain::{chainmonitor, BlockLocator};
 use lightning::ln::channelmanager::{self, ChainParameters, ChannelManagerReadArgs};
 use lightning::ln::msgs::{RoutingMessageHandler, SocketAddress};
@@ -59,10 +60,9 @@ use crate::chain::ChainSource;
 use crate::config::BitcoindRestClientConfig;
 use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole, Config,
-	ElectrumSyncConfig, EsploraSyncConfig, HRNResolverConfig, TorConfig,
-	CHANNEL_TX_FACTS_CACHE_CAPACITY, CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT,
-	DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME, DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY,
-	PAYMENT_CACHE_WARMUP_COUNT,
+	EsploraSyncConfig, HRNResolverConfig, TorConfig, CHANNEL_TX_FACTS_CACHE_CAPACITY,
+	CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
+	DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT,
 };
 use crate::connection::ConnectionManager;
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
@@ -121,6 +121,9 @@ use crate::{Node, NodeMetrics, PersistedNodeMetrics};
 
 const LSPS_HARDENED_CHILD_INDEX: u32 = 577;
 const PERSISTER_MAX_PENDING_UPDATES: u64 = 100;
+// Match the ancestor-history capacity of LDK's BlockLocator. Keeping the initial sparse
+// checkpoint behind the tip allows reorgs within this window to be replayed.
+const WALLET_BIRTHDAY_BLOCK_BUFFER: u32 = ANTI_REORG_DELAY * 2;
 
 #[derive(Debug, Clone)]
 enum ChainDataSourceConfig {
@@ -130,8 +133,6 @@ enum ChainDataSourceConfig {
 		headers: HashMap<String, String>,
 		sync_config: Option<EsploraSyncConfig>,
 	},
-	#[cfg(feature = "chain-electrum")]
-	Electrum { server_url: String, sync_config: Option<ElectrumSyncConfig> },
 	#[cfg(feature = "chain-bitcoind")]
 	Bitcoind {
 		rpc_host: String,
@@ -233,12 +234,8 @@ pub enum BuildError {
 	AsyncPaymentsConfigMismatch,
 	/// An attempt to setup a DNS Resolver failed.
 	DNSResolverSetupFailed,
-	/// We failed to determine the current chain tip on first startup.
-	///
-	/// Returned when a fresh node is built against a Bitcoin Core RPC or REST chain source that
-	/// is unreachable or misconfigured, so we cannot learn the tip height/hash to use as the
-	/// wallet birthday. Falling back to genesis would silently force a full-history rescan on
-	/// the next successful startup, so we abort instead.
+	/// We failed to fetch the current tip hash or the wallet birthday hash from the configured
+	/// Bitcoin Core backend.
 	ChainTipFetchFailed,
 	/// The configured wallet rescan height is above the current chain tip.
 	WalletRescanHeightTooHigh,
@@ -283,7 +280,7 @@ impl fmt::Display for BuildError {
 			Self::ChainTipFetchFailed => {
 				write!(
 					f,
-					"Failed to determine the current chain tip on first startup. Verify the chain data source is reachable and correctly configured."
+					"Failed to fetch the current tip hash or the wallet birthday hash. Verify the chain data source is reachable and correctly configured."
 				)
 			},
 			Self::WalletRescanHeightTooHigh => {
@@ -429,19 +426,6 @@ impl NodeBuilder {
 		self
 	}
 
-	/// Configures the [`Node`] instance to source its chain data from the given Electrum server.
-	///
-	/// If no `sync_config` is given, default values are used. See [`ElectrumSyncConfig`] for more
-	/// information.
-	#[cfg(feature = "chain-electrum")]
-	pub fn set_chain_source_electrum(
-		&mut self, server_url: String, sync_config: Option<ElectrumSyncConfig>,
-	) -> &mut Self {
-		self.chain_data_source_config =
-			Some(ChainDataSourceConfig::Electrum { server_url, sync_config });
-		self
-	}
-
 	/// Configures the [`Node`] instance to connect to a Bitcoin Core node via RPC.
 	///
 	/// This method establishes an RPC connection that enables all essential chain operations including
@@ -453,7 +437,12 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	#[cfg(feature = "chain-bitcoind")]
 	pub fn set_chain_source_bitcoind_rpc(
 		&mut self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
@@ -482,7 +471,12 @@ impl NodeBuilder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	#[cfg(feature = "chain-bitcoind")]
 	pub fn set_chain_source_bitcoind_rest(
 		&mut self, rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16,
@@ -814,7 +808,7 @@ impl NodeBuilder {
 		let mut storage_dir_path: PathBuf = self.config.storage_dir_path.clone().into();
 		storage_dir_path.push("fs_store");
 
-		let kv_store = runtime.block_on(open_or_migrate_fs_store(storage_dir_path))?;
+		let kv_store = runtime.block_on(open_or_migrate_fs_store(storage_dir_path, &logger))?;
 		self.build_with_store_runtime_and_logger(node_entropy, kv_store, runtime, logger)
 	}
 
@@ -1099,20 +1093,6 @@ impl Builder {
 	}
 }
 
-#[cfg(all(feature = "uniffi", feature = "chain-electrum"))]
-#[uniffi::export]
-impl Builder {
-	/// Configures the [`Node`] instance to source its chain data from the given Electrum server.
-	///
-	/// If no `sync_config` is given, default values are used. See [`ElectrumSyncConfig`] for more
-	/// information.
-	pub fn set_chain_source_electrum(
-		&self, server_url: String, sync_config: Option<ElectrumSyncConfig>,
-	) {
-		self.inner.write().expect("lock").set_chain_source_electrum(server_url, sync_config);
-	}
-}
-
 #[cfg(all(feature = "uniffi", feature = "chain-bitcoind"))]
 #[uniffi::export]
 impl Builder {
@@ -1127,7 +1107,12 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	pub fn set_chain_source_bitcoind_rpc(
 		&self, rpc_host: String, rpc_port: u16, rpc_user: String, rpc_password: String,
 		wallet_rescan_from_height: Option<u32>,
@@ -1153,7 +1138,12 @@ impl Builder {
 	/// * `wallet_rescan_from_height` - Optional wallet birthday height to rescan from (inclusive) on
 	///   first startup, before wallet state exists. Existing wallets are not rewound. The height
 	///   must be at or below the current tip. Passing `Some(0)` rescans from genesis; passing `None`
-	///   checkpoints at the current tip.
+	///   checkpoints 12 blocks behind the current tip, or at genesis on shorter chains. Explicit
+	///   heights also scan at least this window, starting earlier if needed to include the
+	///   requested height.
+	///
+	/// This margin does not guarantee recovery from deeper reorgs. If a reorg removes the
+	/// birthday checkpoint, the wallet may stop synchronizing and require recovery.
 	pub fn set_chain_source_bitcoind_rest(
 		&self, rest_host: String, rest_port: u16, rpc_host: String, rpc_port: u16,
 		rpc_user: String, rpc_password: String, wallet_rescan_from_height: Option<u32>,
@@ -1691,20 +1681,6 @@ fn build_with_store_internal(
 			)
 			.map_err(|()| BuildError::ChainSourceSetupFailed)?
 		},
-		#[cfg(feature = "chain-electrum")]
-		Some(ChainDataSourceConfig::Electrum { server_url, sync_config }) => {
-			let sync_config = sync_config.unwrap_or(ElectrumSyncConfig::default());
-			ChainSource::new_electrum(
-				server_url.clone(),
-				sync_config,
-				Arc::clone(&fee_estimator),
-				Arc::clone(&tx_broadcaster),
-				Arc::clone(&kv_store),
-				Arc::clone(&config),
-				Arc::clone(&logger),
-				Arc::clone(&node_metrics),
-			)
-		},
 		#[cfg(feature = "chain-bitcoind")]
 		Some(ChainDataSourceConfig::Bitcoind {
 			rpc_host,
@@ -1745,7 +1721,12 @@ fn build_with_store_internal(
 				)
 				.await
 			}),
-		},
+		}
+		.map(|(chain_source, chain_tip)| (chain_source, Some(chain_tip)))
+		.map_err(|e| {
+			log_error!(logger, "Failed to fetch Bitcoin Core chain tip: {}", e);
+			BuildError::ChainTipFetchFailed
+		})?,
 
 		#[cfg(feature = "chain-esplora")]
 		None => {
@@ -1849,27 +1830,6 @@ fn build_with_store_internal(
 			wallet
 		},
 		None => {
-			// Guard against silently setting the wallet birthday to genesis on a fresh node:
-			// if we are creating a new wallet but failed to learn the current chain tip from
-			// a Bitcoin Core RPC/REST backend, we'd otherwise persist fresh wallet state
-			// pinned at height 0 and force a full-history rescan once the backend comes back.
-			// Abort cleanly instead so the misconfiguration surfaces on the first startup.
-			// Esplora/Electrum backends currently never return a tip at build time, so they
-			// retain their existing behavior.
-			#[cfg(feature = "chain-bitcoind")]
-			let uses_bitcoind =
-				matches!(chain_data_source_config, Some(ChainDataSourceConfig::Bitcoind { .. }));
-			#[cfg(not(feature = "chain-bitcoind"))]
-			let uses_bitcoind = false;
-
-			if wallet_rescan_from_height.is_none() && chain_tip_opt.is_none() && uses_bitcoind {
-				log_error!(
-					logger,
-					"Failed to determine chain tip on first startup. Aborting to avoid pinning the wallet birthday to genesis."
-				);
-				return Err(BuildError::ChainTipFetchFailed);
-			}
-
 			// We hold off on persisting the wallet until its initial checkpoint is in place, as
 			// a wallet persisted without it would reload at genesis.
 			let mut wallet = BdkWallet::create(descriptor.clone(), change_descriptor.clone())
@@ -1880,60 +1840,66 @@ fn build_with_store_internal(
 					BuildError::WalletSetupFailed
 				})?;
 
-			// Decide which block (if any) to insert as the initial BDK checkpoint. If the
-			// bitcoind config provides a wallet rescan height, use the preceding block as the
-			// checkpoint so synchronization includes the requested height. Otherwise, use the
-			// current chain tip to avoid any rescan.
-			let checkpoint_block = match wallet_rescan_from_height {
-				None => chain_tip_opt,
+			// Default to a checkpoint behind the tip so a reorg does not immediately invalidate
+			// the wallet's sparse birthday checkpoint. Scan at least the requested history and
+			// at least the birthday margin, even when an explicit rescan height is supplied.
+			let checkpoint_height = if let Some(chain_tip) = chain_tip_opt {
+				let mut height = chain_tip.height.saturating_sub(WALLET_BIRTHDAY_BLOCK_BUFFER);
+				if let Some(rescan_height) = wallet_rescan_from_height {
+					if rescan_height > chain_tip.height {
+						log_error!(
+							logger,
+							"Wallet rescan height {} is above current chain tip {}.",
+							rescan_height,
+							chain_tip.height
+						);
+						return Err(BuildError::WalletRescanHeightTooHigh);
+					}
+					// Synchronization connects blocks strictly above the checkpoint.
+					height = height.min(rescan_height.saturating_sub(1));
+				}
+				Some(height)
+			} else {
+				None
+			};
+			let checkpoint_block: Option<BlockLocator> = match checkpoint_height {
+				None => None,
 				#[cfg(feature = "chain-bitcoind")]
 				Some(height) => {
-					if let Some(chain_tip) = chain_tip_opt {
-						if height > chain_tip.height {
-							log_error!(
-								logger,
-								"Wallet rescan height {} is above current chain tip {}.",
-								height,
-								chain_tip.height
-							);
-							return Err(BuildError::WalletRescanHeightTooHigh);
-						}
-					}
-					// `synchronize_listeners` connects blocks strictly above each listener's
-					// checkpoint. The genesis block is already BDK's initial checkpoint, so
-					// saturating subtraction also handles a requested height of zero.
-					let checkpoint_height = height.saturating_sub(1);
-
 					let utxo_source = chain_source.as_utxo_source().ok_or_else(|| {
 						log_error!(
 							logger,
-							"Wallet rescan height requested but the chain source does not support block-by-height lookups.",
+							"Wallet checkpoint requested but the chain source does not support block-by-height lookups."
 						);
 						BuildError::WalletSetupFailed
 					})?;
-					let hash_res = runtime.block_on(async {
-						lightning_block_sync::gossip::UtxoSource::get_block_hash_by_height(
-							&utxo_source,
-							checkpoint_height,
+					let hash = match runtime.block_on(async {
+						tokio::time::timeout(
+							std::time::Duration::from_secs(
+								crate::chain::bitcoind::CHAIN_POLLING_TIMEOUT_SECS,
+							),
+							lightning_block_sync::gossip::UtxoSource::get_block_hash_by_height(
+								&utxo_source,
+								height,
+							),
 						)
 						.await
-					});
-					match hash_res {
-						Ok(hash) => Some(BlockLocator::new(hash, checkpoint_height)),
-						Err(e) => {
+					}) {
+						Ok(Ok(hash)) => hash,
+						failure => {
 							log_error!(
 								logger,
-								"Failed to resolve checkpoint block hash at height {} for wallet rescan from height {}: {:?}",
-								checkpoint_height,
+								"Failed to resolve the wallet birthday hash at height {}: {:?}",
 								height,
-								e,
+								failure
 							);
-							return Err(BuildError::WalletSetupFailed);
+							return Err(BuildError::ChainTipFetchFailed);
 						},
-					}
+					};
+					Some(BlockLocator::new(hash, height))
 				},
 				#[cfg(not(feature = "chain-bitcoind"))]
-				Some(_) => unreachable!("wallet rescans require the chain-bitcoind feature"),
+				Some(_) => unreachable!("wallet checkpoints require the chain-bitcoind feature"),
 			};
 
 			if let Some(best_block) = checkpoint_block {
@@ -2721,9 +2687,10 @@ pub(crate) fn optionally_install_rustls_cryptoprovider() {
 	static INIT_CRYPTO: Once = Once::new();
 
 	INIT_CRYPTO.call_once(|| {
-		// Ensure we always install a `CryptoProvider` for `rustls` if it was somehow not previously installed by now.
+		// Only install our default `CryptoProvider` for `rustls` if none was set previously, leaving
+		// the choice to any downstream code that explicitly installed one.
 		if rustls::crypto::CryptoProvider::get_default().is_none() {
-			let _ = rustls::crypto::ring::default_provider().install_default();
+			let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 		}
 
 		// Refuse to startup without TLS support. Better to catch it now than even later at runtime.
@@ -3190,5 +3157,16 @@ mod tests {
 		let mut builder = NodeBuilder::new();
 		builder.set_runtime(multi_thread_runtime.handle().clone()).unwrap();
 		assert!(builder.setup_runtime(&logger).is_ok(), "a multi-threaded runtime should be used");
+	}
+
+	#[test]
+	fn default_crypto_provider_supports_post_quantum_key_exchange() {
+		super::optionally_install_rustls_cryptoprovider();
+
+		let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+		assert!(
+			provider.kx_groups.iter().any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
+			"the default CryptoProvider should offer hybrid post-quantum key exchange"
+		);
 	}
 }

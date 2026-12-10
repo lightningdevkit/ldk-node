@@ -50,7 +50,7 @@ use crate::types::{Broadcaster, ChainMonitor, ChannelManager, DynStore, Sweeper,
 use crate::{Error, PersistedNodeMetrics};
 
 const CHAIN_POLLING_INTERVAL_SECS: u64 = 2;
-const CHAIN_POLLING_TIMEOUT_SECS: u64 = 10;
+pub(crate) const CHAIN_POLLING_TIMEOUT_SECS: u64 = 10;
 
 type BitcoindSpvClient =
 	SpvClient<ChainPoller<Arc<BitcoindClient>, BitcoindClient>, Arc<ChainListener>>;
@@ -517,6 +517,10 @@ impl BitcoindChainSource {
 				let elapsed_ms = now.elapsed().map(|d| d.as_millis()).unwrap_or(0);
 				log_trace!(self.logger, "Finished polling best tip in {}ms", elapsed_ms);
 				*self.latest_chain_tip.write().expect("lock") = Some(tip);
+			},
+			Ok((ChainTip::Better(tip), false)) => {
+				log_error!(self.logger, "Failed to sync to new chain tip at height {}", tip.height);
+				return Err(Error::TxSyncFailed);
 			},
 			Ok(_) => {},
 			Err(e) => {

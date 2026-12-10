@@ -63,7 +63,7 @@ fn main() {
 LDK Node currently comes with a decidedly opinionated set of design choices:
 
 - On-chain data is handled by the integrated [BDK][bdk] wallet.
-- Chain data may currently be sourced from the Bitcoin Core RPC interface, or from an [Electrum][electrum] or [Esplora][esplora] server.
+- Chain data may currently be sourced from the Bitcoin Core RPC interface or from an [Esplora][esplora] server.
 - Wallet and channel state may be persisted to an [SQLite][sqlite] or [PostgreSQL][postgresql] database, to the filesystem, to a VSS server, or to a custom back-end to be implemented by the user.
 - Gossip data may be sourced via Lightning's peer-to-peer network or the [Rapid Gossip Sync](https://docs.rs/lightning-rapid-gossip-sync/*/lightning_rapid_gossip_sync/) protocol.
 - Entropy for the Lightning and on-chain wallets may be sourced from raw bytes or a [BIP39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki) mnemonic. In addition, LDK Node offers the means to generate and persist the entropy bytes to disk.
@@ -75,9 +75,9 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 | Feature | Functionality |
 | --- | --- |
 | `chain-esplora` | Esplora chain source |
-| `chain-electrum` | Electrum chain source |
 | `chain-bitcoind` | Bitcoin Core RPC and REST chain source |
-| `storage-sqlite` | SQLite storage |
+| `storage-sqlite` | SQLite storage, linking the system's SQLite library |
+| `storage-sqlite-bundled` | SQLite storage, building SQLite from source |
 | `storage-filesystem` | Filesystem storage |
 | `storage-vss` | Versioned Storage Service storage |
 | `storage-postgres` | PostgreSQL storage |
@@ -86,9 +86,13 @@ LDK Node's optional dependencies are grouped by the functionality they provide:
 | `uniffi` | UniFFI language bindings |
 | `uniffi-default` | The standard language-binding feature set |
 
-The `default` feature set preserves the native Rust API's previous behavior. It enables all three
-chain sources, SQLite, filesystem and VSS storage, and unified payments. PostgreSQL and UniFFI
-remain opt-in. Every build must enable at least one chain source feature.
+The `default` feature set enables the Esplora and Bitcoin Core chain sources, bundled SQLite,
+filesystem and VSS storage, and unified payments. PostgreSQL and UniFFI remain opt-in. Every build
+must enable at least one chain source feature.
+
+`storage-sqlite` links the SQLite library installed on the system, which hence needs to be
+available at build time and at runtime, in version 3.35.0 or newer. Enable `storage-sqlite-bundled`
+instead to build SQLite from source and link it statically, which requires a C compiler.
 
 On Linux, `storage-postgres` uses the system OpenSSL installation and requires the OpenSSL
 development headers and `pkg-config`. Enable `storage-postgres-vendored-tls` instead to build
@@ -98,10 +102,10 @@ Disable the default features to select only the functionality and dependencies a
 needs. For example:
 
 ```shell
-cargo build --no-default-features --features chain-esplora,storage-sqlite
+cargo build --no-default-features --features chain-esplora,storage-sqlite-bundled
 ```
 
-`uniffi-default` enables UniFFI, Esplora, Electrum, SQLite, VSS, and unified payments. It excludes
+`uniffi-default` enables UniFFI, Esplora, bundled SQLite, VSS, and unified payments. It excludes
 Bitcoin Core, filesystem storage, and PostgreSQL. Binding users can add any of those features:
 
 ```shell
@@ -133,6 +137,18 @@ LDK Node itself is written in [Rust][rust] and may therefore be natively added a
 ## MSRV
 The Minimum Supported Rust Version (MSRV) is currently 1.85.0.
 
+The SQLite storage features accept any `libsqlite3-sys` release from 0.28 onwards, of which 0.39 and
+newer require Rust 1.88. Cargo only prefers dependency versions matching an application's
+`rust-version` from resolver version 3 on, which is the default as of the 2024 edition. Applications
+using an older resolver hence need to opt in to build with a toolchain older than Rust 1.88, either
+by setting `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` in the environment or by adding the
+following to `.cargo/config.toml`:
+
+```toml
+[resolver]
+incompatible-rust-versions = "fallback"
+```
+
 ## Running Tests
 
 Rust integration tests and benchmarks require Bitcoin Core and Esplora-enabled `electrs` binaries.
@@ -153,7 +169,6 @@ compatible binaries you already have. Cargo's automatic binary downloads are dis
 [rust_crate]: https://crates.io/
 [ldk]: https://lightningdevkit.org/
 [bdk]: https://bitcoindevkit.org/
-[electrum]: https://github.com/spesmilo/electrum-protocol
 [esplora]: https://github.com/Blockstream/esplora
 [sqlite]: https://sqlite.org/
 [postgresql]: https://www.postgresql.org/

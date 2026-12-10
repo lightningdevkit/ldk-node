@@ -1,6 +1,9 @@
 # Pending
 
 ## Compatibility Notes
+- Building a node with a Bitcoin Core backend now requires successfully fetching the chain
+  tip, including when loading existing nodes. This prevents unintended rescans from genesis
+  after interrupted initialization. (#1276)
 - Inbound BOLT11 payments now report amounts net of any withheld LSP fee as soon as they
   become claimable, consistently with completed payments and BOLT12. Pending invoices from
   v0.7 and earlier retain invoice-based amounts, minus any recorded fee, until another payment
@@ -45,6 +48,16 @@
 - `BalanceDetails::spendable_onchain_balance_sats` no longer includes wallet outputs selected
   as inputs of a channel funding transaction or splice that has yet to confirm. They remain
   part of `total_onchain_balance_sats` until the transaction is seen by a wallet sync. (#1037)
+- LDK Node now installs `aws-lc-rs` as the default `rustls` `CryptoProvider`. As some of
+  its dependencies still enable `rustls`' `ring` provider, both providers may be compiled in,
+  in which case `rustls` can't pick a process-wide default on its own. Rust applications that
+  use `rustls` before building their `Node` should therefore install their preferred provider
+  via `CryptoProvider::install_default` prior to their first TLS use, as otherwise `rustls`
+  may panic.
+- Support for sourcing chain data from Electrum servers has been removed. The `chain-electrum`
+  feature, `Builder::set_chain_source_electrum`, and `ElectrumSyncConfig` are gone, and nodes
+  previously syncing via Electrum need to be configured with an Esplora or Bitcoin Core chain
+  source instead.
 
 ## Feature and API updates
 - `Node::splice_out_max` withdraws the maximum available channel balance to an on-chain address.
@@ -72,11 +85,11 @@
   an LSP when an inbound payment is received through an LSPS2 just-in-time channel.
 - The Bitcoin Core RPC and REST chain-source builder methods now accept an optional
   `wallet_rescan_from_height` argument. Passing a height lets fresh wallets rescan from a known
-  birthday block instead of checkpointing at the current tip, which is useful when restoring a
-  wallet on a pruned node where the full history is unavailable but the wallet birthday height is
-  known. Existing wallets are not rewound, and future heights fail the build. Passing `Some(0)`
-  rescans from genesis; passing `None` keeps the default current-tip checkpoint behavior. (#884)
-- `EsploraSyncConfig` and `ElectrumSyncConfig` now support `force_wallet_full_scan`. When set,
+  birthday block, which is useful when restoring a wallet on a pruned node where the full history
+  is unavailable but the wallet birthday height is known. Existing wallets are not rewound, and
+  future heights fail the build. Passing `Some(0)` rescans from genesis; passing `None` checkpoints
+  12 blocks behind the current tip, or at genesis on shorter chains. (#884, #1274)
+- `EsploraSyncConfig` now supports `force_wallet_full_scan`. When set,
   the on-chain wallet keeps using BDK `full_scan` instead of incremental sync until a full scan
   succeeds, allowing restored wallets to rediscover funds sent to previously-unknown addresses.
 - The `ChannelDetails` returned by `Node::list_channels` now exposes the negotiated
@@ -97,6 +110,11 @@
   transaction.
 
 ## Bug Fixes and Improvements
+- New Bitcoin Core RPC/REST wallets default to a checkpoint 12 blocks behind the chain tip
+  (or genesis on shorter chains), allowing reorgs within that window to be replayed. This adds
+  up to 12 blocks of initial scanning. Explicit rescan heights scan at least this window as well
+  as all requested history. Existing wallets are unchanged. Deeper reorgs that remove the
+  birthday checkpoint can still prevent wallet synchronization and require recovery. (#1274)
 - `Node::bump_channel_funding_fee` can now fee-bump a splice made with
   `Node::splice_in_with_all` without spending the anchor reserve or failing for lack of a change
   output. The splice now spends the wallet's confirmed UTXOs in full, so a bump is paid by adding

@@ -39,8 +39,6 @@ use electrsd::corepc_node::{Client as BitcoindClient, Node as BitcoinD};
 use electrsd::electrum_client::ElectrumApi;
 use electrsd::{corepc_node, ElectrsD};
 use ldk_node::bip39::{Mnemonic, WordCount};
-#[cfg(feature = "chain-electrum")]
-use ldk_node::config::ElectrumSyncConfig;
 #[cfg(feature = "chain-esplora")]
 use ldk_node::config::EsploraSyncConfig;
 use ldk_node::config::{AsyncPaymentsRole, Config};
@@ -390,8 +388,6 @@ pub(crate) fn random_chain_source<'a>(
 		let mut sources = Vec::new();
 		#[cfg(feature = "chain-esplora")]
 		sources.push("ESPLORA".to_string());
-		#[cfg(feature = "chain-electrum")]
-		sources.push("ELECTRUM".to_string());
 		#[cfg(feature = "chain-bitcoind")]
 		{
 			sources.push("BITCOIND_RPC".to_string());
@@ -405,11 +401,6 @@ pub(crate) fn random_chain_source<'a>(
 		"ESPLORA" => {
 			println!("Randomly setting up Esplora chain syncing...");
 			TestChainSource::Esplora(electrsd)
-		},
-		#[cfg(feature = "chain-electrum")]
-		"ELECTRUM" => {
-			println!("Randomly setting up Electrum chain syncing...");
-			TestChainSource::Electrum(electrsd)
 		},
 		#[cfg(feature = "chain-bitcoind")]
 		"BITCOIND_RPC" => {
@@ -661,8 +652,6 @@ async fn settle_force_close_balance<E: ElectrumApi>(
 pub(crate) enum TestChainSource<'a> {
 	#[cfg(feature = "chain-esplora")]
 	Esplora(&'a ElectrsD),
-	#[cfg(feature = "chain-electrum")]
-	Electrum(&'a ElectrsD),
 	#[cfg(feature = "chain-bitcoind")]
 	BitcoindRpcSync(&'a BitcoinD),
 	#[cfg(feature = "chain-bitcoind")]
@@ -751,17 +740,6 @@ pub(crate) fn configure_chain_source(
 				sync_config.full_scan_stop_gap = full_scan_stop_gap;
 			}
 			builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-		},
-		#[cfg(feature = "chain-electrum")]
-		TestChainSource::Electrum(electrsd) => {
-			let electrum_url = format!("tcp://{}", electrsd.electrum_url);
-			let mut sync_config = ElectrumSyncConfig::default();
-			sync_config.background_sync_config = None;
-			sync_config.force_wallet_full_scan = config.force_wallet_full_scan;
-			if let Some(full_scan_stop_gap) = config.full_scan_stop_gap {
-				sync_config.full_scan_stop_gap = full_scan_stop_gap;
-			}
-			builder.set_chain_source_electrum(electrum_url.clone(), Some(sync_config));
 		},
 		#[cfg(feature = "chain-bitcoind")]
 		TestChainSource::BitcoindRpcSync(bitcoind) => {

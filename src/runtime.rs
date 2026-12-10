@@ -166,15 +166,6 @@ impl Runtime {
 		*background_processor_task = Some(handle);
 	}
 
-	pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
-	where
-		F: FnOnce() -> R + Send + 'static,
-		R: Send + 'static,
-	{
-		let handle = self.handle();
-		handle.spawn_blocking(func)
-	}
-
 	pub fn block_on<F: Future>(&self, future: F) -> F::Output {
 		// While we generally decided not to overthink via which call graph users would enter our
 		// runtime context, we'd still try to reuse whatever current context would be present
