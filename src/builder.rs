@@ -2934,6 +2934,50 @@ mod tests {
 	}
 
 	#[test]
+	fn bolt12_outbound_rejects_wrong_network() {
+		use bitcoin::Network;
+		use lightning::offers::offer::OfferBuilder;
+
+		use crate::error::Error;
+		use crate::ffi::maybe_wrap;
+
+		let build = |network, seed| {
+			let mut builder = NodeBuilder::new();
+			builder.set_network(network);
+			#[cfg(not(feature = "uniffi"))]
+			let entropy = NodeEntropy::from_seed_bytes([seed; 64]);
+			#[cfg(feature = "uniffi")]
+			let entropy = NodeEntropy::from_seed_bytes(vec![seed; 64]).unwrap();
+			builder
+				.build_with_store_and_logger(
+					entropy,
+					InMemoryStore::new(),
+					Arc::new(Logger::new_log_facade()),
+				)
+				.unwrap()
+		};
+		let sender = build(Network::Regtest, 44);
+		let offer = maybe_wrap(
+			OfferBuilder::new(sender.node_id())
+				.description("test".to_string())
+				.amount_msats(10_000)
+				.chain(Network::Testnet)
+				.build()
+				.unwrap(),
+		);
+		let outbound = sender.bolt12_payment();
+
+		// Exercise outbound validation without starting background tasks or connecting peers.
+		*sender.is_running.write().unwrap() = true;
+		let send = outbound.send(&offer, None, None, None);
+		let send_amount = outbound.send_using_amount(&offer, 10_000, None, None, None);
+		*sender.is_running.write().unwrap() = false;
+
+		assert_eq!(send, Err(Error::InvalidNetwork));
+		assert_eq!(send_amount, Err(Error::InvalidNetwork));
+	}
+
+	#[test]
 	fn unstarted_node_rejects_live_node_apis() {
 		use std::str::FromStr;
 
