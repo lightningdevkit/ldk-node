@@ -2093,10 +2093,9 @@ impl Wallet {
 		// Skip the reveal flush when the record write fails: reveals made durable without
 		// record coverage would, after a crash, be indices no path ever pools or hands out
 		// again — permanently skipped in the keychain, widening the gap a restore from seed
-		// must scan across. Retained in the persister instead, they either flush with a later
-		// persist call or die with the process, in which case the next run re-derives the same
-		// indices. (An unrelated persist call can still flush them before the record retry
-		// succeeds, so the window is narrowed, not closed.)
+		// must scan across. Staged with the persister instead, they are left out of unrelated
+		// persist calls and either flush with a later refill whose record write succeeds or die
+		// with the process, in which case the next run re-derives the same indices.
 		locked_persister.persist_address_pool(indices).await.map_err(|e| {
 			log_error!(self.logger, "Failed to persist address pool: {}", e);
 			Error::PersistenceFailed
@@ -5616,6 +5615,31 @@ mod tests {
 		assert!(indices.contains(&unpersisted_index));
 		let last_revealed = wallet.inner.lock().unwrap().derivation_index(KeychainKind::External);
 		assert_eq!(last_revealed, Some(unpersisted_index));
+	}
+
+	#[tokio::test]
+	async fn failed_pool_record_write_keeps_reveals_out_of_unrelated_persists() {
+		let fail_store = FailSwitchStore::new();
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(fail_store.clone()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		wallet.refill_address_pool().await.unwrap();
+		let pooled_last_revealed =
+			wallet.inner.lock().unwrap().derivation_index(KeychainKind::External);
+
+		// Simulate a handout whose refill fails on its first write, the pool record's: the
+		// replacement address it revealed stays with the persister, covered by no record.
+		wallet.address_pool.lock().unwrap().available.pop_front().unwrap();
+		fail_store.fail_writes.store(true, Ordering::Release);
+		assert!(wallet.refill_address_pool().await.is_err());
+		fail_store.fail_writes.store(false, Ordering::Release);
+
+		// An unrelated persist must not make that reveal durable: after a restart, no path would
+		// pool or hand out its index again.
+		wallet.next_unused_internal_address().await.unwrap();
+
+		let reloaded = new_test_wallet(Arc::clone(&store), true).await;
+		let last_revealed = reloaded.inner.lock().unwrap().derivation_index(KeychainKind::External);
+		assert_eq!(last_revealed, pooled_last_revealed);
 	}
 
 	#[tokio::test]
