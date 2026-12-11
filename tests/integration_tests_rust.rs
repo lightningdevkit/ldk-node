@@ -3357,6 +3357,191 @@ async fn connection_build_rejects_inbound_when_lightning_connections_disabled() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn connect_persist_does_not_overwrite_address_while_connected() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+
+	let node_id_b = node_b.node_id();
+	let good_addr = node_b.listening_addresses().unwrap().into_iter().next().unwrap();
+	node_a.connect(node_id_b, good_addr.clone(), true).unwrap();
+
+	// Already connected, so this does not dial. A typo must not replace the working address.
+	let typo = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port: 1 };
+	node_a.connect(node_id_b, typo, true).unwrap();
+
+	// `list_peers` prefers the live socket address, so stop first and read the stored one.
+	node_a.stop().unwrap();
+	let stored = node_a.list_peers().into_iter().find(|p| p.node_id == node_id_b).unwrap();
+	assert_eq!(stored.address, good_addr);
+
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn connect_persist_replaces_address_after_peer_restart() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let node_a = setup_node(&chain_source, random_config());
+
+	let mut config_b = random_config();
+	let listening = config_b.node_config.listening_addresses.clone().unwrap();
+	assert!(listening.len() >= 2, "node_b must listen on two addresses");
+	let first = listening[0].clone();
+	let second = listening[1].clone();
+	let node_b = setup_node(&chain_source, config_b.clone());
+	let node_id_b = node_b.node_id();
+
+	node_a.connect(node_id_b, first, true).unwrap();
+
+	node_b.stop().unwrap();
+	drop(node_b);
+	let deadline = std::time::Instant::now() + Duration::from_secs(15);
+	loop {
+		let still_connected =
+			node_a.list_peers().iter().any(|peer| peer.node_id == node_id_b && peer.is_connected);
+		if !still_connected {
+			break;
+		}
+		assert!(deadline > std::time::Instant::now(), "peer stayed connected after node_b stopped");
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+
+	// The peer moved: same identity, fresh store, only the second listening address.
+	config_b.node_config.listening_addresses = Some(vec![second.clone()]);
+	config_b.node_config.storage_dir_path =
+		common::random_storage_path().to_str().unwrap().to_owned();
+	let node_b = setup_node(&chain_source, config_b);
+	assert_eq!(node_b.node_id(), node_id_b);
+	node_a.connect(node_id_b, second.clone(), true).unwrap();
+
+	// `list_peers` prefers the live socket address, so stop first and read the stored one.
+	node_a.stop().unwrap();
+	let stored = node_a.list_peers().into_iter().find(|peer| peer.node_id == node_id_b).unwrap();
+	assert_eq!(stored.address, second);
+
+	node_b.stop().unwrap();
+}
+
+/// Accepts TCP connections without completing the Lightning handshake, and closes each after
+/// `hold`. The pending-connection slot is registered before this listener accepts, so
+/// [`Self::wait_for_accept`] means a dial of `addr` is already in flight.
+struct StallingListener {
+	addr: SocketAddress,
+	port: u16,
+	accepted: Arc<AtomicUsize>,
+	shutdown: Arc<AtomicBool>,
+}
+
+impl StallingListener {
+	fn spawn(hold: Duration) -> Self {
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let accepted = Arc::new(AtomicUsize::new(0));
+		let shutdown = Arc::new(AtomicBool::new(false));
+		let thread_accepted = Arc::clone(&accepted);
+		let thread_shutdown = Arc::clone(&shutdown);
+		std::thread::spawn(move || loop {
+			if thread_shutdown.load(Ordering::SeqCst) {
+				break;
+			}
+			match listener.accept() {
+				Ok((stream, _)) => {
+					if thread_shutdown.load(Ordering::SeqCst) {
+						break;
+					}
+					thread_accepted.fetch_add(1, Ordering::SeqCst);
+					std::thread::spawn(move || {
+						std::thread::sleep(hold);
+						drop(stream);
+					});
+				},
+				Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+				Err(_) => break,
+			}
+		});
+		Self {
+			addr: SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port },
+			port,
+			accepted,
+			shutdown,
+		}
+	}
+
+	async fn wait_for_accept(&self) {
+		let deadline = std::time::Instant::now() + Duration::from_secs(10);
+		while self.accepted.load(Ordering::SeqCst) == 0 {
+			assert!(
+				deadline > std::time::Instant::now(),
+				"stalling listener accepted no connection"
+			);
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	}
+}
+
+impl Drop for StallingListener {
+	fn drop(&mut self) {
+		self.shutdown.store(true, Ordering::SeqCst);
+		let _ = std::net::TcpStream::connect_timeout(
+			&std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
+			Duration::from_millis(200),
+		);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn connect_dials_own_address_after_joined_attempt_fails() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	let node_a = Arc::new(node_a);
+	let node_id_b = node_b.node_id();
+	let node_addr_b = node_b.listening_addresses().unwrap().first().unwrap().clone();
+	let listener = StallingListener::spawn(Duration::from_secs(2));
+
+	let stalled_node = Arc::clone(&node_a);
+	let stalling_addr = listener.addr.clone();
+	let stalled = std::thread::spawn(move || stalled_node.connect(node_id_b, stalling_addr, false));
+	listener.wait_for_accept().await;
+
+	node_a.connect(node_id_b, node_addr_b.clone(), true).unwrap();
+	assert_eq!(stalled.join().unwrap(), Err(NodeError::ConnectionFailed));
+
+	// `list_peers` prefers the live socket address, so stop first and read the stored one.
+	node_a.stop().unwrap();
+	let stored = node_a.list_peers().into_iter().find(|peer| peer.node_id == node_id_b).unwrap();
+	assert_eq!(stored.address, node_addr_b);
+
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn connect_does_not_redial_address_of_failed_joined_attempt() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let (node_a, node_b) = setup_two_nodes(&chain_source, false, false);
+	let node_a = Arc::new(node_a);
+	let node_id_b = node_b.node_id();
+	let listener = StallingListener::spawn(Duration::from_secs(2));
+
+	let stalled_node = Arc::clone(&node_a);
+	let stalling_addr = listener.addr.clone();
+	let stalled = std::thread::spawn(move || stalled_node.connect(node_id_b, stalling_addr, false));
+	listener.wait_for_accept().await;
+
+	assert_eq!(
+		node_a.connect(node_id_b, listener.addr.clone(), false),
+		Err(NodeError::ConnectionFailed)
+	);
+	assert_eq!(stalled.join().unwrap(), Err(NodeError::ConnectionFailed));
+	assert_eq!(listener.accepted.load(Ordering::SeqCst), 1);
+
+	node_a.stop().unwrap();
+	node_b.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn disconnect_reports_failure_to_remove_peer() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let chain_source = random_chain_source(&bitcoind, &electrsd);
@@ -7149,8 +7334,7 @@ async fn async_payment() {
 			.filter(|n| {
 				node.network_graph().node(n).map_or(false, |info| info.announcement_info.is_some())
 			})
-			.count()
-			>= 2
+			.count() >= 2
 	};
 
 	// Wait for everyone to see all channels and node announcements.
