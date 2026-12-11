@@ -15,6 +15,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bitcoin::constants::ChainHash;
 use lightning::blinded_path::message::BlindedMessagePath;
 use lightning::ln::channelmanager::{OptionalOfferPaymentParams, PaymentId};
 use lightning::offers::offer::{Amount, Offer as LdkOffer, OfferFromHrn, Quantity};
@@ -94,6 +95,7 @@ pub struct PayerProofOptions {
 /// A payment handler allowing to create and pay [BOLT 12] offers and refunds.
 ///
 /// Should be retrieved by calling [`Node::bolt12_payment`].
+/// Paying an offer for a different network returns [`Error::InvalidNetwork`].
 ///
 /// [BOLT 12]: https://github.com/lightning/bolts/blob/master/12-offer-encoding.md
 /// [`Node::bolt12_payment`]: crate::Node::bolt12_payment
@@ -133,11 +135,23 @@ impl Bolt12Payment {
 		}
 	}
 
+	fn checked_outbound_offer<'a>(&self, offer: &'a Offer) -> Result<&'a LdkOffer, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let offer = maybe_deref(offer);
+		if !offer.supports_chain(ChainHash::using_genesis_block(self.config.network)) {
+			return Err(Error::InvalidNetwork);
+		}
+		Ok(offer)
+	}
+
 	pub(crate) fn send_using_amount_inner(
 		&self, offer: &Offer, amount_msat: u64, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>, hrn: Option<HumanReadableName>,
 	) -> Result<PaymentId, Error> {
-		let offer = maybe_deref(offer);
+		let offer = self.checked_outbound_offer(offer)?;
 
 		let payment_id = PaymentId(self.keys_manager.get_secure_random_bytes());
 		let retry_strategy = self.config.payment_retry_strategy;
@@ -345,11 +359,7 @@ impl Bolt12Payment {
 		&self, offer: &Offer, quantity: Option<u64>, payer_note: Option<String>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
-
-		let offer = maybe_deref(offer);
+		let offer = self.checked_outbound_offer(offer)?;
 
 		let payment_id = PaymentId(self.keys_manager.get_secure_random_bytes());
 		let retry_strategy = self.config.payment_retry_strategy;

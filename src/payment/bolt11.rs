@@ -20,6 +20,7 @@ use lightning::ln::outbound_payment::{Bolt11PaymentError, RetryableSendFailure};
 use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
 use lightning_invoice::{
 	Bolt11Invoice as LdkBolt11Invoice, Bolt11InvoiceDescription as LdkBolt11InvoiceDescription,
+	Currency,
 };
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
@@ -50,6 +51,7 @@ type Bolt11InvoiceDescription = crate::ffi::Bolt11InvoiceDescription;
 /// A payment handler allowing to create and pay [BOLT 11] invoices.
 ///
 /// Should be retrieved by calling [`Node::bolt11_payment`].
+/// Paying or probing an invoice for a different network returns [`Error::InvalidNetwork`].
 ///
 /// [BOLT 11]: https://github.com/lightning/bolts/blob/master/11-payment-encoding.md
 /// [`Node::bolt11_payment`]: crate::Node::bolt11_payment
@@ -153,6 +155,20 @@ impl Bolt11Payment {
 }
 
 impl Bolt11Payment {
+	fn checked_outbound_invoice<'a>(
+		&self, invoice: &'a Bolt11Invoice,
+	) -> Result<&'a LdkBolt11Invoice, Error> {
+		if !*self.is_running.read().expect("lock") {
+			return Err(Error::NotRunning);
+		}
+
+		let invoice = maybe_deref(invoice);
+		if invoice.currency() != Currency::from(self.config.network) {
+			return Err(Error::InvalidNetwork);
+		}
+		Ok(invoice)
+	}
+
 	fn send_internal(
 		&self, invoice: &LdkBolt11Invoice, amount_msat: Option<u64>,
 		route_parameters: Option<RouteParametersConfig>,
@@ -263,11 +279,7 @@ impl Bolt11Payment {
 	pub fn send(
 		&self, invoice: &Bolt11Invoice, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
-
-		let invoice = maybe_deref(invoice);
+		let invoice = self.checked_outbound_invoice(invoice)?;
 		self.send_internal(
 			invoice,
 			None,
@@ -290,11 +302,7 @@ impl Bolt11Payment {
 		&self, invoice: &Bolt11Invoice, amount_msat: u64,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
-
-		let invoice = maybe_deref(invoice);
+		let invoice = self.checked_outbound_invoice(invoice)?;
 		if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {
 			if amount_msat < invoice_amount_msat {
 				log_error!(
@@ -329,11 +337,7 @@ impl Bolt11Payment {
 		&self, invoice: &Bolt11Invoice, amount_msat: u64,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<PaymentId, Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
-
-		let invoice = maybe_deref(invoice);
+		let invoice = self.checked_outbound_invoice(invoice)?;
 		let invoice_amount_msat = invoice.amount_milli_satoshis().ok_or_else(|| {
 			log_error!(self.logger, "Failed to underpay as the given invoice is \"zero-amount\".");
 			Error::InvalidInvoice
@@ -769,11 +773,7 @@ impl Bolt11Payment {
 	pub fn send_probes(
 		&self, invoice: &Bolt11Invoice, route_parameters: Option<RouteParametersConfig>,
 	) -> Result<(), Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
-
-		let invoice = maybe_deref(invoice);
+		let invoice = self.checked_outbound_invoice(invoice)?;
 		let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
 
 		let amount_msat = invoice.amount_milli_satoshis().ok_or_else(|| {
@@ -814,11 +814,7 @@ impl Bolt11Payment {
 		&self, invoice: &Bolt11Invoice, amount_msat: u64,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<(), Error> {
-		if !*self.is_running.read().expect("lock") {
-			return Err(Error::NotRunning);
-		}
-
-		let invoice = maybe_deref(invoice);
+		let invoice = self.checked_outbound_invoice(invoice)?;
 		let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
 
 		if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {
