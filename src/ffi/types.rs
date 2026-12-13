@@ -3786,7 +3786,8 @@ mod tests {
 	}
 
 	fn check_bolt12_invoice_signature(invoice: &Bolt12Invoice) {
-		use bitcoin::secp256k1::{schnorr::Signature, Message, Secp256k1};
+		use bitcoin::secp256k1::schnorr::Signature;
+		use bitcoin::secp256k1::{Message, Secp256k1};
 
 		let signature = Signature::from_slice(&invoice.signature()).unwrap();
 		let message = Message::from_digest(invoice.signable_hash().try_into().unwrap());
