@@ -137,13 +137,13 @@ mod tests {
 	use std::fs;
 	use std::path::{Path, PathBuf};
 
-	use crate::logger::Logger;
 	use lightning::util::persist::{migrate_kv_store_data_async, KVStore};
 	use lightning_persister::fs_store::v1::FilesystemStore;
 	use lightning_persister::fs_store::v2::FilesystemStoreV2;
 
 	use super::open_or_migrate_fs_store;
 	use crate::io::test_utils::random_storage_path;
+	use crate::logger::Logger;
 
 	const TEST_PRIMARY_NAMESPACE: &str = "test_primary_namespace";
 	const TEST_SECONDARY_NAMESPACE: &str = "test_secondary_namespace";
