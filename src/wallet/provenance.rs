@@ -25,7 +25,10 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning::ln::types::ChannelId;
 use lightning::util::persist::PageToken;
 use lightning::util::ser::Writeable;
-use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
+use lightning::{
+	impl_ser_tlv_based_upgradable, impl_writeable_tlv_based,
+	impl_writeable_tlv_based_enum_upgradable,
+};
 
 use crate::config::{CHANNEL_TX_FACTS_MAX_RECORDS, CHANNEL_TX_FACTS_MAX_RECORD_BYTES};
 use crate::data_store::{StorableObject, StorableObjectId};
@@ -51,7 +54,7 @@ pub(crate) enum ChannelOutputRole {
 	Direct,
 }
 
-impl_writeable_tlv_based_enum!(ChannelOutputRole,
+impl_writeable_tlv_based_enum_upgradable!(ChannelOutputRole,
 	(0, Funding) => {},
 	(2, Anchor) => {},
 	(4, Htlc) => {},
@@ -75,9 +78,9 @@ pub(crate) struct ChannelOutputFact {
 	pub user_channel_id: Option<UserChannelId>,
 }
 
-impl_writeable_tlv_based!(ChannelOutputFact, {
+impl_ser_tlv_based_upgradable!(ChannelOutputFact, {
 	(0, vout, required),
-	(2, role, required),
+	(2, role, upgradable_required),
 	(4, counterparty_node_id, required),
 	(6, channel_id, required),
 	(8, user_channel_id, option),
@@ -130,6 +133,9 @@ pub(crate) struct ChannelTxFacts {
 	pub txid: Txid,
 	/// Outputs of this transaction a channel laid claim to: ones it controls rather than the
 	/// wallet, and ones it paid straight to the wallet.
+	///
+	/// An output recorded by a later version of LDK Node in a role this version doesn't know is
+	/// left out when the record is read.
 	pub outputs: Vec<ChannelOutputFact>,
 	/// What this transaction is, when a producer identified it directly.
 	pub self_role: Option<TransactionType>,
@@ -149,7 +155,7 @@ pub(crate) struct ChannelTxFacts {
 impl_writeable_tlv_based!(ChannelTxFacts, {
 	(0, txid, required),
 	(2, outputs, optional_vec),
-	(4, self_role, option),
+	(4, self_role, upgradable_option),
 	(6, local_figures, option),
 	(8, recorded_at_height, required),
 	(10, locked_inputs, optional_vec),
@@ -915,7 +921,7 @@ mod tests {
 	use bitcoin::absolute::LockTime;
 	use bitcoin::transaction::Version;
 	use bitcoin::{Amount, OutPoint, ScriptBuf, TxIn, TxOut, Witness};
-	use lightning::util::ser::{Readable, Writeable};
+	use lightning::util::ser::{MaybeReadable, Readable, Writeable};
 
 	use super::*;
 
@@ -952,6 +958,14 @@ mod tests {
 		assert_eq!(&decoded, object);
 	}
 
+	fn round_trip_upgradable<T: MaybeReadable + Writeable + PartialEq + std::fmt::Debug>(
+		object: &T,
+	) {
+		let encoded = object.encode();
+		let decoded: Option<T> = MaybeReadable::read(&mut &encoded[..]).expect("round trip");
+		assert_eq!(decoded.as_ref(), Some(object));
+	}
+
 	fn full_facts() -> ChannelTxFacts {
 		let channel = test_channel(1);
 		let facts = ChannelTxFacts::new(test_txid(7))
@@ -979,8 +993,8 @@ mod tests {
 		let facts = full_facts();
 		round_trip(&facts);
 		for output in &facts.outputs {
-			round_trip(output);
-			round_trip(&output.role);
+			round_trip_upgradable(output);
+			round_trip_upgradable(&output.role);
 		}
 		round_trip(facts.local_figures.as_ref().expect("figures are set"));
 

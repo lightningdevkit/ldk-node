@@ -16,7 +16,7 @@ use lightning::offers::offer::OfferId;
 use lightning::util::ser::{Readable, Writeable};
 use lightning::{
 	_init_and_read_len_prefixed_tlv_fields, impl_writeable_tlv_based,
-	impl_writeable_tlv_based_enum, write_tlv_fields,
+	impl_writeable_tlv_based_enum, impl_writeable_tlv_based_enum_upgradable, write_tlv_fields,
 };
 use lightning_types::payment::{PaymentHash, PaymentPreimage, PaymentSecret};
 use lightning_types::string::UntrustedString;
@@ -481,7 +481,7 @@ pub enum TransactionType {
 	},
 }
 
-impl_writeable_tlv_based_enum!(TransactionType,
+impl_writeable_tlv_based_enum_upgradable!(TransactionType,
 	(0, Funding) => {
 		(0, channels, optional_vec),
 	},
@@ -529,9 +529,10 @@ pub enum PaymentKind {
 		/// `None` for plain on-chain sends, for records written by versions of LDK Node that
 		/// predate on-chain transaction classification, for transactions of channels opened
 		/// before this node began recording what its channels' transactions are, for a
-		/// transaction whose channel's report of it could not be recorded, and for a transaction
-		/// of a channel that resolved long enough ago for what would classify it to have expired;
-		/// see [`TransactionType`].
+		/// transaction whose channel's report of it could not be recorded, for a transaction of a
+		/// channel that resolved long enough ago for what would classify it to have expired, and
+		/// for a transaction classified by a newer version of LDK Node using a type this version
+		/// doesn't recognize; see [`TransactionType`].
 		tx_type: Option<TransactionType>,
 	},
 	/// A [BOLT 11] payment.
@@ -641,7 +642,7 @@ impl PaymentKind {
 impl_writeable_tlv_based_enum!(PaymentKind,
 	(0, Onchain) => {
 		(0, txid, required),
-		(1, tx_type, option),
+		(1, tx_type, upgradable_option),
 		(2, status, required),
 	},
 	(2, Bolt11) => {

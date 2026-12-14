@@ -31,7 +31,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bitcoin::secp256k1::PublicKey;
 use lightning::util::persist::KVStore;
 use lightning::util::ser::{Readable, Writeable};
-use lightning::{impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
+use lightning::{
+	impl_ser_tlv_based_upgradable, impl_writeable_tlv_based,
+	impl_writeable_tlv_based_enum_upgradable,
+};
 use lightning_liquidity::lsps2::msgs::LSPS2OpeningFeeParams;
 use lightning_liquidity::lsps2::utils::compute_opening_fee;
 use tokio::sync::Mutex as AsyncMutex;
@@ -69,7 +72,7 @@ impl LeaseCacheTargetId {
 	}
 }
 
-impl_writeable_tlv_based_enum!(LeaseCacheTargetId,
+impl_writeable_tlv_based_enum_upgradable!(LeaseCacheTargetId,
 	(0, Fixed) => {
 		(1, amount_msat, required),
 	},
@@ -93,8 +96,8 @@ impl LeaseCacheTarget {
 	}
 }
 
-impl_writeable_tlv_based!(LeaseCacheTarget, {
-	(1, id, required),
+impl_ser_tlv_based_upgradable!(LeaseCacheTarget, {
+	(1, id, upgradable_required),
 	(3, absolute_expiry, option),
 	(5, last_accessed, required),
 });
@@ -884,9 +887,9 @@ mod tests {
 	fn cache_targets_roundtrip() {
 		let target = cache_target(LeaseCacheTargetId::Fixed { amount_msat: 1_000 }, Some(42), 7);
 
-		let encoded = target.encode();
-		let decoded = LeaseCacheTarget::read(&mut &encoded[..]).unwrap();
-		assert_eq!(decoded, target);
+		let encoded = LeaseCacheTargets { targets: vec![target.clone()] }.encode();
+		let decoded = LeaseCacheTargets::read(&mut &encoded[..]).unwrap();
+		assert_eq!(decoded.targets, vec![target]);
 	}
 
 	#[tokio::test]
