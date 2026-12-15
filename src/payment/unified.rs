@@ -311,9 +311,12 @@ impl UnifiedPayment {
 							return Err(Error::NotRunning);
 						}
 
+						let amount_msat = amount_msat
+							.or_else(|| resolved.ln_payment_amount().map(|amt| amt.milli_sats()))
+							.unwrap_or(0);
 						self.bolt12_payment.send_using_amount_inner(
 							&offer,
-							amount_msat.unwrap_or(0),
+							amount_msat,
 							None,
 							None,
 							route_parameters,
