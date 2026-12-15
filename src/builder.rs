@@ -2290,8 +2290,10 @@ fn build_with_store_internal(
 			.resolution_config
 		{
 			HRNResolverConfig::Blip32 => {
-				let hrn_res =
-					Arc::new(LDKOnionMessageDNSSECHrnResolver::new(Arc::clone(&network_graph)));
+				let hrn_res = Arc::new(LDKOnionMessageDNSSECHrnResolver::new(
+					Arc::clone(&network_graph),
+					Vec::new(),
+				));
 				hrn_resolver = HRNResolver::Onion(Arc::clone(&hrn_res));
 				blip32_resolver = Some(Arc::clone(&hrn_res));
 

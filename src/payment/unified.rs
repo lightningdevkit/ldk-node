@@ -32,7 +32,7 @@ use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
 use crate::config::HRN_RESOLUTION_TIMEOUT_SECS;
 use crate::error::Error;
 use crate::ffi::maybe_wrap;
-use crate::logger::{log_error, LdkLogger, Logger};
+use crate::logger::{log_debug, log_error, LdkLogger, Logger};
 use crate::payment::{Bolt11Payment, Bolt12Payment, HRNResolver, OnchainPayment};
 use crate::Config;
 
@@ -258,7 +258,10 @@ impl UnifiedPayment {
 			},
 			PaymentInstructions::FixedAmount(instr) => {
 				if let Some(user_amount_msat) = amount_msat {
-					if instr.max_amount().map_or(false, |amt| user_amount_msat < amt.milli_sats()) {
+					// Only consider the methods we can pay, as `max_amount` also covers others.
+					let max_amount =
+						core::cmp::max(instr.ln_payment_amount(), instr.onchain_payment_amount());
+					if max_amount.map_or(false, |amt| user_amount_msat < amt.milli_sats()) {
 						log_error!(self.logger, "Amount specified is less than the amount in the parsed URI. Aborting the payment.");
 						return Err(Error::InvalidAmount);
 					}
@@ -272,6 +275,7 @@ impl UnifiedPayment {
 			PaymentMethod::LightningBolt12(_) => 0,
 			PaymentMethod::LightningBolt11(_) => 1,
 			PaymentMethod::OnChain(_) => 2,
+			PaymentMethod::Bark(_) | PaymentMethod::Cashu(_) => 3,
 		});
 
 		for method in sorted_payment_methods {
@@ -355,8 +359,21 @@ impl UnifiedPayment {
 					}
 				},
 				PaymentMethod::LightningBolt11(invoice) => {
+					let amountless_invoice_amount = if invoice.amount_milli_satoshis().is_none() {
+						resolved.ln_payment_amount()
+					} else {
+						None
+					};
 					let invoice = maybe_wrap(invoice.clone());
-					let payment_result = self.bolt11_invoice.send(&invoice, route_parameters);
+					let payment_result = if let Some(amount) = amountless_invoice_amount {
+						self.bolt11_invoice.send_using_amount(
+							&invoice,
+							amount.milli_sats(),
+							route_parameters,
+						)
+					} else {
+						self.bolt11_invoice.send(&invoice, route_parameters)
+					};
 
 					match payment_result {
 						Ok(payment_id) => {
@@ -408,6 +425,9 @@ impl UnifiedPayment {
 						.send_to_address_inner(&address, amt_sats, None)
 						.await?;
 					return Ok(UnifiedPaymentResult::Onchain { txid });
+				},
+				PaymentMethod::Bark(_) | PaymentMethod::Cashu(_) => {
+					log_debug!(self.logger, "Skipping unsupported payment method in URI.");
 				},
 			}
 		}
