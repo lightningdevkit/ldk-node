@@ -62,7 +62,7 @@ use crate::config::{
 	default_user_config, may_announce_channel, AnnounceError, AsyncPaymentsRole, Config,
 	EsploraSyncConfig, HRNResolverConfig, TorConfig, CHANNEL_TX_FACTS_CACHE_CAPACITY,
 	CHANNEL_TX_FACTS_CACHE_WARMUP_COUNT, DEFAULT_ESPLORA_SERVER_URL, DEFAULT_LOG_FILENAME,
-	DEFAULT_LOG_LEVEL, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT,
+	DEFAULT_LOG_LEVEL, MAX_NODE_ADDRESSES, PAYMENT_CACHE_CAPACITY, PAYMENT_CACHE_WARMUP_COUNT,
 };
 use crate::connection::ConnectionManager;
 use crate::data_store::{KeepAllEntries, KeepLeastRecentlyUsed};
@@ -625,7 +625,7 @@ impl NodeBuilder {
 	pub fn set_listening_addresses(
 		&mut self, listening_addresses: Vec<SocketAddress>,
 	) -> Result<&mut Self, BuildError> {
-		if listening_addresses.len() > 100 {
+		if listening_addresses.len() > MAX_NODE_ADDRESSES {
 			return Err(BuildError::InvalidListeningAddresses);
 		}
 
@@ -641,7 +641,7 @@ impl NodeBuilder {
 	pub fn set_announcement_addresses(
 		&mut self, announcement_addresses: Vec<SocketAddress>,
 	) -> Result<&mut Self, BuildError> {
-		if announcement_addresses.len() > 100 {
+		if announcement_addresses.len() > MAX_NODE_ADDRESSES {
 			return Err(BuildError::InvalidAnnouncementAddresses);
 		}
 
@@ -1543,6 +1543,16 @@ fn build_with_store_internal(
 	seed_bytes: [u8; 64], runtime: Arc<Runtime>, logger: Arc<Logger>, kv_store: Arc<DynStore>,
 ) -> Result<Node, BuildError> {
 	optionally_install_rustls_cryptoprovider();
+
+	if config.listening_addresses.as_ref().is_some_and(|a| a.len() > MAX_NODE_ADDRESSES) {
+		log_error!(logger, "At most {} listening addresses may be set.", MAX_NODE_ADDRESSES);
+		return Err(BuildError::InvalidListeningAddresses);
+	}
+
+	if config.announcement_addresses.as_ref().is_some_and(|a| a.len() > MAX_NODE_ADDRESSES) {
+		log_error!(logger, "At most {} announcement addresses may be set.", MAX_NODE_ADDRESSES);
+		return Err(BuildError::InvalidAnnouncementAddresses);
+	}
 
 	if config.disable_lightning_connections
 		&& config.listening_addresses.as_ref().is_some_and(|addresses| !addresses.is_empty())
