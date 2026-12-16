@@ -4109,12 +4109,17 @@ impl Wallet {
 
 		// The recorded facts can miss a channel's funding transaction: a report the facts store
 		// had no room for, or failed to write, is dropped, and wallet sync then records the
-		// transaction as an ordinary outbound payment. The node's channel outputs include the
-		// funding output of every channel it has, so check them as well. If the channel state
-		// cannot be consulted, refuse, since whether the transaction funds a channel is then
-		// unknown.
-		let Some(channel_outputs) =
-			self.channel_liveness.get().and_then(|liveness| liveness.channel_outputs())
+		// transaction as an ordinary outbound payment. The node's channel state is asked instead
+		// of that record. Its channel outputs include the funding output of every channel it has.
+		// A pending splice is not that output until the splice locks, but LDK has tracked the
+		// round's txid — and the channel's funding txid — since signature exchange, before the
+		// transaction can appear in the mempool, so those txids cannot go stale the way the record
+		// can. If the channel state cannot be consulted, refuse, since whether the transaction
+		// funds a channel is then unknown.
+		let Some((channel_outputs, funding_txids)) =
+			self.channel_liveness.get().and_then(|liveness| {
+				Some((liveness.channel_outputs()?, liveness.tracked_funding_txids()?))
+			})
 		else {
 			log_error!(
 				self.logger,
@@ -4128,6 +4133,15 @@ impl Wallet {
 			log_error!(
 				self.logger,
 				"Cannot RBF payment {} via bump_fee_rbf: an output of {} belongs to a channel of this node's; a pending splice is fee-bumped with bump_channel_funding_fee",
+				payment_id,
+				txid,
+			);
+			return Err(Error::InvalidPaymentId);
+		}
+		if funding_txids.contains(&txid) {
+			log_error!(
+				self.logger,
+				"Cannot RBF payment {} via bump_fee_rbf: LDK is tracking {} as a channel funding transaction; a pending splice is fee-bumped with bump_channel_funding_fee",
 				payment_id,
 				txid,
 			);
@@ -12116,23 +12130,59 @@ mod tests {
 		));
 	}
 
-	/// The node's channel state lists an output of some transaction other than the one the fee
-	/// bump is asked to replace. That is no reason to refuse: the fee bump goes on to attempt
-	/// the replacement.
+	/// Wallet sync recorded a splice before its classification was written, so the payment stands
+	/// as an ordinary outbound send whose inputs the wallet owns. The splice is not the channel's
+	/// funding output yet — that still points at the pre-splice funding — but LDK is already
+	/// tracking the round. The fee bump refuses it from that channel state rather than replacing
+	/// a transaction LDK is negotiating.
 	#[tokio::test]
-	async fn an_on_chain_fee_bump_passes_a_transaction_that_funds_no_channel() {
+	async fn an_on_chain_fee_bump_refuses_a_splice_round_ldk_is_tracking() {
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
 		let wallet = new_test_wallet(Arc::clone(&store), false).await;
-		let (_spend, payment_id) = replaceable_spend(&wallet, 0x26, None).await;
+		let (spend, payment_id) = replaceable_spend(&wallet, 0x27, None).await;
+		let txid = spend.compute_txid();
 		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
 		wallet.set_channel_liveness(TestLiveness::of(TestChannelState {
 			channel_outputs: vec![ChannelOutput {
 				channel: Channel { counterparty_node_id, channel_id },
 				user_channel_id: Some(UserChannelId(1)),
 				role: ChannelOutputRole::Funding,
-				txid: Txid::from_byte_array([0x36; 32]),
+				txid: Txid::from_byte_array([0x37; 32]),
 				vout: 0,
 			}],
+			funding_txids: vec![txid],
+			..Default::default()
+		}));
+
+		let result = wallet.bump_fee_rbf(payment_id, None, 0).await;
+		assert!(matches!(result, Err(Error::InvalidPaymentId)), "{:?}", result);
+		let payment = record_of(&wallet, &payment_id).await.expect("the record stays");
+		assert!(
+			matches!(payment.kind, PaymentKind::Onchain { txid: recorded, .. } if recorded == txid),
+			"the negotiated funding transaction must not be replaced: {:?}",
+			payment.kind,
+		);
+	}
+
+	/// The node's channel state lists an output of some transaction other than the one the fee
+	/// bump is asked to replace, and tracks that other transaction as funding. That is no reason
+	/// to refuse: the fee bump goes on to attempt the replacement.
+	#[tokio::test]
+	async fn an_on_chain_fee_bump_passes_a_transaction_that_funds_no_channel() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(Arc::clone(&store), false).await;
+		let (_spend, payment_id) = replaceable_spend(&wallet, 0x26, None).await;
+		let (counterparty_node_id, channel_id) = test_counterparty_and_channel();
+		let other_funding = Txid::from_byte_array([0x36; 32]);
+		wallet.set_channel_liveness(TestLiveness::of(TestChannelState {
+			channel_outputs: vec![ChannelOutput {
+				channel: Channel { counterparty_node_id, channel_id },
+				user_channel_id: Some(UserChannelId(1)),
+				role: ChannelOutputRole::Funding,
+				txid: other_funding,
+				vout: 0,
+			}],
+			funding_txids: vec![other_funding],
 			..Default::default()
 		}));
 
@@ -12309,6 +12359,9 @@ mod tests {
 		monitors: Vec<ChannelId>,
 		tracked_outputs: Vec<Option<ChannelId>>,
 		channel_outputs: Vec<ChannelOutput>,
+		/// Funding transactions LDK is tracking, including splice rounds that are not yet the
+		/// channel's funding output.
+		funding_txids: Vec<Txid>,
 	}
 
 	/// A stand-in for the node's channel state. Its contents are set whether or not it can be
@@ -12359,6 +12412,13 @@ mod tests {
 				return None;
 			}
 			Some(self.state.lock().unwrap().channel_outputs.clone())
+		}
+
+		fn tracked_funding_txids(&self) -> Option<HashSet<Txid>> {
+			if !self.reachable.load(Ordering::Acquire) {
+				return None;
+			}
+			Some(self.state.lock().unwrap().funding_txids.iter().copied().collect())
 		}
 	}
 
