@@ -32,7 +32,7 @@ pub use forwarding::{
 #[cfg(feature = "unified-payments")]
 pub(crate) use hrn::HRNResolver;
 pub(crate) use metadata::PaymentMetadata;
-pub use onchain::OnchainPayment;
+pub use onchain::{OnchainPayment, OnchainPaymentResult};
 pub use spontaneous::SpontaneousPayment;
 pub use store::{
 	Channel, ConfirmationStatus, LSPS2Parameters, PageToken, PaymentDetails, PaymentDetailsPage,

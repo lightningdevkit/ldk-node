@@ -70,7 +70,8 @@ use crate::fee_estimator::{ConfirmationTarget, FeeEstimator, OnchainFeeEstimator
 use crate::logger::{log_debug, log_error, log_info, log_trace, log_warn, LdkLogger, Logger};
 use crate::payment::store::{Channel, ConfirmationStatus, PaymentDetailsUpdate};
 use crate::payment::{
-	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
+	OnchainPaymentResult, PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus,
+	TransactionType,
 };
 use crate::runtime::Runtime;
 use crate::types::{Broadcaster, ChannelTxFactsStore, OnchainPaymentTracker, PaymentStore};
@@ -2488,7 +2489,7 @@ impl Wallet {
 	pub(crate) async fn send_to_address(
 		&self, address: &bitcoin::Address, send_amount: OnchainSendAmount,
 		fee_rate: Option<FeeRate>,
-	) -> Result<Txid, Error> {
+	) -> Result<OnchainPaymentResult, Error> {
 		self.parse_and_validate_address(&address)?;
 
 		// Use the set fee_rate or default to fee estimation.
@@ -2630,6 +2631,7 @@ impl Wallet {
 			(tx, seen_at, events, locked_wallet.take_staged().unwrap_or_default())
 		};
 		let txid = tx.compute_txid();
+		let payment_id = PaymentId(txid.to_byte_array());
 		// The wallet is written first: a crash in between then leaves a transaction the next sync
 		// evicts, rather than a payment record for a transaction the wallet does not know.
 		let recorded = async {
@@ -2647,7 +2649,7 @@ impl Wallet {
 			// The send is reported as failed, so nothing may broadcast the transaction later on:
 			// it leaves the wallet's view, and its payment record with it.
 			self.inner.lock().expect("lock").apply_evicted_txs([(txid, seen_at)]);
-			if let Err(e) = self.remove_payment(&PaymentId(txid.to_byte_array())).await {
+			if let Err(e) = self.remove_payment(&payment_id).await {
 				log_error!(self.logger, "Failed to remove the payment of a failed send: {}", e);
 			}
 			return Err(e);
@@ -2684,7 +2686,7 @@ impl Wallet {
 			},
 		}
 
-		Ok(txid)
+		Ok(OnchainPaymentResult { payment_id, txid })
 	}
 
 	pub(crate) async fn select_confirmed_utxos(
@@ -13198,7 +13200,7 @@ mod tests {
 			cur_anchor_reserve_sats: 0,
 		};
 		let fee_rate = Some(FeeRate::from_sat_per_kwu(500));
-		let txid = wallet.send_to_address(&address, amount, fee_rate).await.unwrap();
+		let txid = wallet.send_to_address(&address, amount, fee_rate).await.unwrap().txid;
 
 		let snapshots = snapshot_store.snapshots.lock().unwrap().clone();
 		assert!(snapshots.len() > baseline);

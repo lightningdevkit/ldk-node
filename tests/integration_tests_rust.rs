@@ -47,8 +47,9 @@ use ldk_node::config::{
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::LSPS2ServiceConfig;
 use ldk_node::payment::{
-	ConfirmationStatus, ForwardedPaymentId, PayerProofOptions, PaymentDetails, PaymentDirection,
-	PaymentKind, PaymentStatus, TransactionType, UnifiedPaymentResult,
+	ConfirmationStatus, ForwardedPaymentId, OnchainPaymentResult, PayerProofOptions,
+	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
+	UnifiedPaymentResult,
 };
 use ldk_node::{
 	BuildError, Builder, Event, Node, NodeError, ReserveType, SpliceFailureReason, SpliceOutput,
@@ -1667,9 +1668,10 @@ async fn back_to_back_onchain_sends_before_sync() {
 
 	let first_address = bitcoind.client.new_address().unwrap();
 	let second_address = bitcoind.client.new_address().unwrap();
-	let first_txid = node.onchain_payment().send_to_address(&first_address, 100_000, None).unwrap();
+	let first_txid =
+		node.onchain_payment().send_to_address(&first_address, 100_000, None).unwrap().txid;
 	let second_txid =
-		node.onchain_payment().send_to_address(&second_address, 100_000, None).unwrap();
+		node.onchain_payment().send_to_address(&second_address, 100_000, None).unwrap().txid;
 
 	wait_for_tx(&electrsd.client, first_txid).await;
 	wait_for_tx(&electrsd.client, second_txid).await;
@@ -2145,6 +2147,16 @@ async fn failed_start_winds_down_background_tasks() {
 	node.stop().unwrap();
 }
 
+fn received_onchain_payment(node: &TestNode, txid: Txid) -> PaymentDetails {
+	let mut payments = node.list_all_payments().into_iter().filter(|p| {
+		p.direction == PaymentDirection::Inbound
+			&& matches!(p.kind, PaymentKind::Onchain { txid: stored_txid, .. } if stored_txid == txid)
+	});
+	let payment = payments.next().expect("receiver recorded the on-chain transaction");
+	assert!(payments.next().is_none(), "multiple inbound payments for {txid}");
+	payment
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn onchain_send_receive() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -2233,14 +2245,14 @@ async fn onchain_send_receive() {
 	);
 
 	let amount_to_send_sats = 54321;
-	let txid =
+	let OnchainPaymentResult { payment_id, txid } =
 		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	let payment_id = PaymentId(txid.to_byte_array());
-	let payment_a = node_a.payment(&payment_id).unwrap().unwrap();
+	let payment_a = received_onchain_payment(&node_a, txid);
+	let receiver_payment_id = payment_a.id;
 	assert_eq!(payment_a.status, PaymentStatus::Pending);
 	match payment_a.kind {
 		PaymentKind::Onchain { status, tx_type, .. } => {
@@ -2282,7 +2294,7 @@ async fn onchain_send_receive() {
 		node_b.list_payments_matching(|p| matches!(p.kind, PaymentKind::Onchain { .. }));
 	assert_eq!(node_b_payments.len(), 3);
 
-	let payment_a = node_a.payment(&payment_id).unwrap().unwrap();
+	let payment_a = node_a.payment(&receiver_payment_id).unwrap().unwrap();
 	match payment_a.kind {
 		PaymentKind::Onchain { txid: _txid, status, tx_type } => {
 			assert_eq!(_txid, txid);
@@ -2303,7 +2315,12 @@ async fn onchain_send_receive() {
 	}
 
 	let addr_b = node_b.onchain_payment().new_address().unwrap();
-	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None).unwrap();
+	let OnchainPaymentResult { payment_id, txid } =
+		node_a.onchain_payment().send_all_to_address(&addr_b, true, None).unwrap();
+	let payment = node_a.payment(&payment_id).unwrap().expect("outbound payment exists");
+	assert!(
+		matches!(payment.kind, PaymentKind::Onchain { txid: stored_txid, .. } if stored_txid == txid)
+	);
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	wait_for_tx(&electrsd.client, txid).await;
 
@@ -2326,7 +2343,7 @@ async fn onchain_send_receive() {
 	assert_eq!(node_b_payments.len(), 4);
 
 	let addr_b = node_b.onchain_payment().new_address().unwrap();
-	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, false, None).unwrap();
+	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, false, None).unwrap().txid;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	wait_for_tx(&electrsd.client, txid).await;
 
@@ -2371,7 +2388,7 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 	node_b.sync_wallets().unwrap();
 
 	let amount_to_send_sats = 100_000;
-	let txid =
+	let OnchainPaymentResult { payment_id, txid } =
 		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 
@@ -2379,9 +2396,10 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	let payment_id = PaymentId(txid.to_byte_array());
-	for node in [&node_a, &node_b] {
-		let payment = node.payment(&payment_id).unwrap().unwrap();
+	let receiver_payment_id = received_onchain_payment(&node_a, txid).id;
+	let node_payments = [(&node_a, receiver_payment_id), (&node_b, payment_id)];
+	for (node, id) in node_payments {
+		let payment = node.payment(&id).unwrap().unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending);
 		match payment.kind {
 			PaymentKind::Onchain { status, .. } => {
@@ -2406,8 +2424,8 @@ async fn reorged_onchain_payment_returns_to_unconfirmed() {
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	for node in [&node_a, &node_b] {
-		let payment = node.payment(&payment_id).unwrap().unwrap();
+	for (node, id) in node_payments {
+		let payment = node.payment(&id).unwrap().unwrap();
 		assert_eq!(payment.status, PaymentStatus::Pending);
 		match payment.kind {
 			PaymentKind::Onchain { status, .. } => {
@@ -2445,7 +2463,7 @@ async fn onchain_send_all_retains_reserve() {
 	assert_eq!(node_b.list_balances().spendable_onchain_balance_sats, premine_amount_sat);
 
 	// Send all over, with 0 reserve as we don't have any channels open.
-	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None).unwrap();
+	let txid = node_a.onchain_payment().send_all_to_address(&addr_b, true, None).unwrap().txid;
 
 	wait_for_tx(&electrsd.client, txid).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -2486,7 +2504,7 @@ async fn onchain_send_all_retains_reserve() {
 		.contains(&node_b.list_balances().spendable_onchain_balance_sats));
 
 	// Send all over again, this time ensuring the reserve is accounted for
-	let txid = node_b.onchain_payment().send_all_to_address(&addr_a, true, None).unwrap();
+	let txid = node_b.onchain_payment().send_all_to_address(&addr_a, true, None).unwrap().txid;
 
 	wait_for_tx(&electrsd.client, txid).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
@@ -3150,7 +3168,7 @@ async fn run_rbf_test(is_insert_block: bool) {
 	let mut txids = Vec::new();
 	let addr = bitcoind.new_address().unwrap();
 	nodes.iter().for_each(|node| {
-		let txid = node.onchain_payment().send_all_to_address(&addr, true, None).unwrap();
+		let txid = node.onchain_payment().send_all_to_address(&addr, true, None).unwrap().txid;
 		txids.push(txid);
 	});
 	for txid in txids {
@@ -7591,7 +7609,7 @@ async fn unified_send_receive_bip21_uri() {
 			Ok(UnifiedPaymentResult::Bolt11 { payment_id: _ }) => {
 				panic!("Expected Bolt12 payment but got Bolt11");
 			},
-			Ok(UnifiedPaymentResult::Onchain { txid: _ }) => {
+			Ok(UnifiedPaymentResult::Onchain { .. }) => {
 				panic!("Expected Bolt12 payment but got On-chain transaction");
 			},
 			Err(e) => {
@@ -7612,7 +7630,7 @@ async fn unified_send_receive_bip21_uri() {
 				println!("\nBolt11 payment sent successfully with PaymentID: {:?}", payment_id);
 				payment_id
 			},
-			Ok(UnifiedPaymentResult::Onchain { txid: _ }) => {
+			Ok(UnifiedPaymentResult::Onchain { .. }) => {
 				panic!("Expected Bolt11 payment but got on-chain transaction");
 			},
 			Err(e) => {
@@ -7628,7 +7646,7 @@ async fn unified_send_receive_bip21_uri() {
 		Err(NodeError::DuplicatePayment) => {
 			// Expected — this is the fix for #1033.
 		},
-		Ok(UnifiedPaymentResult::Onchain { txid }) => {
+		Ok(UnifiedPaymentResult::Onchain { txid, .. }) => {
 			panic!(
 				"Regression: duplicate BOLT11 payment fell back to on-chain. txid={}. See #1033",
 				txid
@@ -7650,7 +7668,11 @@ async fn unified_send_receive_bip21_uri() {
 		Ok(UnifiedPaymentResult::Bolt11 { payment_id: _ }) => {
 			panic!("Expected on-chain payment but got Bolt11");
 		},
-		Ok(UnifiedPaymentResult::Onchain { txid }) => {
+		Ok(UnifiedPaymentResult::Onchain { txid, payment_id }) => {
+			let payment = node_a.payment(&payment_id).unwrap().expect("outbound payment exists");
+			assert!(
+				matches!(payment.kind, PaymentKind::Onchain { txid: stored_txid, .. } if stored_txid == txid)
+			);
 			println!("\nOn-chain transaction successful with Txid: {}", txid);
 			txid
 		},
@@ -7683,7 +7705,7 @@ async fn unified_send_receive_bip21_uri() {
 		Err(NodeError::PersistenceFailed) => {
 			// Expected — the unified payment must abort, not fall back to on-chain.
 		},
-		Ok(UnifiedPaymentResult::Onchain { txid }) => {
+		Ok(UnifiedPaymentResult::Onchain { txid, .. }) => {
 			panic!("Regression: PersistenceFailed fell back to on-chain. txid={}", txid);
 		},
 		other => panic!("Expected PersistenceFailed error, got: {:?}", other),
@@ -9519,7 +9541,7 @@ async fn do_persistence_backwards_compatibility(version: OldLdkVersion) {
 	// keys derived by the upgraded node.
 	let sweep_addr = bitcoind.client.new_address().unwrap();
 	let sweep_txid =
-		node_new.onchain_payment().send_all_to_address(&sweep_addr, false, None).unwrap();
+		node_new.onchain_payment().send_all_to_address(&sweep_addr, false, None).unwrap().txid;
 	wait_for_tx(&electrsd.client, sweep_txid).await;
 	let sweep_tx = electrsd.client.transaction_get(&sweep_txid).unwrap();
 	let mut spent_vouts: Vec<u32> = sweep_tx
@@ -9606,10 +9628,10 @@ async fn onchain_fee_bump_rbf_twice_before_sync() {
 	)
 	.await;
 	node_b.sync_wallets().unwrap();
-	let txid = node_b.onchain_payment().send_to_address(&addr_a, 100_000, None).unwrap();
+	let OnchainPaymentResult { payment_id, txid } =
+		node_b.onchain_payment().send_to_address(&addr_a, 100_000, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	node_b.sync_wallets().unwrap();
-	let payment_id = PaymentId(txid.to_byte_array());
 	let first_fee = node_b.payment(&payment_id).unwrap().unwrap().fee_paid_msat.unwrap();
 
 	let first_replacement = node_b.onchain_payment().bump_fee_rbf(payment_id, None).unwrap();
@@ -9651,13 +9673,15 @@ async fn onchain_fee_bump_rbf() {
 
 	// Send a transaction from node_b to node_a that we'll later bump
 	let amount_to_send_sats = 100_000;
-	let txid =
+	let OnchainPaymentResult { payment_id, txid } =
 		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
-	let payment_id = PaymentId(txid.to_byte_array());
 	let original_payment = node_b
 		.payment(&payment_id)
 		.expect("payment lookup must succeed")
 		.expect("outbound payment must be recorded before wallet sync");
+	assert!(
+		matches!(original_payment.kind, PaymentKind::Onchain { txid: stored_txid, .. } if stored_txid == txid)
+	);
 	let original_fee = original_payment.fee_paid_msat.unwrap();
 
 	wait_for_tx(&electrsd.client, txid).await;
@@ -9677,9 +9701,10 @@ async fn onchain_fee_bump_rbf() {
 	);
 
 	// Bump an inbound payment
+	let receiver_payment_id = received_onchain_payment(&node_a, txid).id;
 	assert_eq!(
 		Err(NodeError::InvalidPaymentId),
-		node_a.onchain_payment().bump_fee_rbf(payment_id, None)
+		node_a.onchain_payment().bump_fee_rbf(receiver_payment_id, None)
 	);
 
 	// Successful fee bump
@@ -9753,12 +9778,8 @@ async fn onchain_fee_bump_rbf() {
 	}
 
 	// Verify node A received the funds correctly
-	let node_a_received_payment = node_a.list_payments_matching(|p| {
-		p.id == payment_id && matches!(p.kind, PaymentKind::Onchain { .. })
-	});
-
-	assert_eq!(node_a_received_payment.len(), 1);
-	match &node_a_received_payment[0].kind {
+	let node_a_received_payment = node_a.payment(&receiver_payment_id).unwrap().unwrap();
+	match &node_a_received_payment.kind {
 		PaymentKind::Onchain { txid: inbound_txid, .. } => {
 			assert_eq!(
 				*inbound_txid, second_bump_txid,
@@ -9767,8 +9788,8 @@ async fn onchain_fee_bump_rbf() {
 		},
 		_ => panic!("Unexpected payment kind"),
 	}
-	assert_eq!(node_a_received_payment[0].amount_msat, Some(amount_to_send_sats * 1000));
-	assert_eq!(node_a_received_payment[0].status, PaymentStatus::Succeeded);
+	assert_eq!(node_a_received_payment.amount_msat, Some(amount_to_send_sats * 1000));
+	assert_eq!(node_a_received_payment.status, PaymentStatus::Succeeded);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -9806,13 +9827,12 @@ async fn onchain_fee_bump_rbf_respects_anchor_reserve() {
 	let buffer_sats = 5_000;
 	assert!(spendable_before > buffer_sats);
 	let amount_to_send_sats = spendable_before - buffer_sats;
-	let txid =
+	let OnchainPaymentResult { payment_id, txid } =
 		node_b.onchain_payment().send_to_address(&addr_a, amount_to_send_sats, None).unwrap();
 	wait_for_tx(&electrsd.client, txid).await;
 	tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 	node_b.sync_wallets().unwrap();
 
-	let payment_id = PaymentId(txid.to_byte_array());
 	let high_fee_rate = bitcoin::FeeRate::from_sat_per_kwu(20_000);
 	assert_eq!(
 		Err(NodeError::InsufficientFunds),
