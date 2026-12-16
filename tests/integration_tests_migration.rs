@@ -218,7 +218,7 @@ async fn migrate_node_across_all_backends() {
 
 	// On-chain send: node -> a foreign address.
 	let bitcoind_addr = bitcoind.client.new_address().unwrap();
-	let txid = node.onchain_payment().send_to_address(&bitcoind_addr, 50_000, None).unwrap();
+	let txid = node.onchain_payment().send_to_address(&bitcoind_addr, 50_000, None).unwrap().txid;
 	common::wait_for_tx(&electrsd.client, txid).await;
 	common::generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node.sync_wallets().unwrap();

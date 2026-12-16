@@ -71,7 +71,7 @@ async fn unified_send_to_hrn() {
 			Ok(UnifiedPaymentResult::Bolt11 { payment_id: _ }) => {
 				panic!("Expected Bolt12 payment but got Bolt11");
 			},
-			Ok(UnifiedPaymentResult::Onchain { txid: _ }) => {
+			Ok(UnifiedPaymentResult::Onchain { .. }) => {
 				panic!("Expected Bolt12 payment but got On-chain transaction");
 			},
 			Err(e) => {

@@ -20,6 +20,16 @@ use crate::runtime::Runtime;
 use crate::types::{ChannelManager, Wallet};
 use crate::wallet::OnchainSendAmount;
 
+/// The identifiers of an outgoing on-chain payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct OnchainPaymentResult {
+	/// The stable ID used to look up the payment or bump its fee.
+	pub payment_id: PaymentId,
+	/// The ID of the original Bitcoin transaction. A fee bump produces a new transaction ID.
+	pub txid: Txid,
+}
+
 /// A payment handler allowing to send and receive on-chain payments.
 ///
 /// Should be retrieved by calling [`Node::onchain_payment`].
@@ -45,7 +55,7 @@ impl OnchainPayment {
 
 	pub(crate) async fn send_to_address_inner(
 		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<bitcoin::FeeRate>,
-	) -> Result<Txid, Error> {
+	) -> Result<OnchainPaymentResult, Error> {
 		let cur_anchor_reserve_sats =
 			crate::total_anchor_channels_reserve_sats(&self.channel_manager, &self.config);
 		let send_amount =
@@ -74,7 +84,7 @@ impl OnchainPayment {
 	/// [`BalanceDetails::total_anchor_channels_reserve_sats`]: crate::BalanceDetails::total_anchor_channels_reserve_sats
 	pub fn send_to_address(
 		&self, address: &bitcoin::Address, amount_sats: u64, fee_rate: Option<FfiFeeRate>,
-	) -> Result<Txid, Error> {
+	) -> Result<OnchainPaymentResult, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -100,7 +110,7 @@ impl OnchainPayment {
 	/// [`BalanceDetails::spendable_onchain_balance_sats`]: crate::balance::BalanceDetails::spendable_onchain_balance_sats
 	pub fn send_all_to_address(
 		&self, address: &bitcoin::Address, retain_reserves: bool, fee_rate: Option<FfiFeeRate>,
-	) -> Result<Txid, Error> {
+	) -> Result<OnchainPaymentResult, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
