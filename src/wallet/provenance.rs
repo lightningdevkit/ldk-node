@@ -430,7 +430,8 @@ pub(crate) struct ChannelOutput {
 /// What the wallet asks the node's channel state: which channels still exist, so retention knows
 /// which recorded facts it may drop, and which channel outputs there are, so the startup pass can
 /// record the ones not reported by a producer and an on-chain fee bump can refuse a transaction
-/// with one.
+/// with one. The fee bump also asks which funding transactions LDK is tracking, so a pending
+/// splice that is not yet the channel's funding output is refused too.
 pub(crate) trait ChannelLiveness: Send + Sync {
 	/// The channels the node's channel manager, chain monitor or output sweeper still knows
 	/// about, or `None` when that state cannot be consulted at all. Nothing is dropped while the
@@ -440,6 +441,15 @@ pub(crate) trait ChannelLiveness: Send + Sync {
 	/// The node's channel outputs, or `None` when the node's channel state cannot be consulted at
 	/// all. An output may be listed more than once, by each part of that state that lists it.
 	fn channel_outputs(&self) -> Option<Vec<ChannelOutput>>;
+
+	/// The funding transactions LDK is tracking for the node's open channels: each channel's
+	/// funding transaction, and every pending splice round that already has one. `None` when the
+	/// channel manager cannot be consulted.
+	///
+	/// A splice round is not the channel's funding output until it locks, so it is absent from
+	/// [`Self::channel_outputs`]. LDK has known its txid since signature exchange, before the
+	/// transaction can appear in the mempool.
+	fn tracked_funding_txids(&self) -> Option<HashSet<Txid>>;
 }
 
 /// The node's own channel state, as [`ChannelLiveness`].
@@ -533,6 +543,20 @@ impl ChannelLiveness for NodeChannelLiveness {
 			});
 		}
 		Some(outputs)
+	}
+
+	fn tracked_funding_txids(&self) -> Option<HashSet<Txid>> {
+		let channel_manager = self.channel_manager.upgrade()?;
+		let mut txids = HashSet::new();
+		for channel in channel_manager.list_channels() {
+			// `funding_txo` stays the pre-splice funding until the splice locks. The pending
+			// rounds are the splice transactions LDK is already negotiating.
+			txids.extend(super::tracked_splice_rounds(
+				channel.splice_details.as_ref(),
+				channel.funding_txo,
+			));
+		}
+		Some(txids)
 	}
 }
 
