@@ -42,7 +42,7 @@ use electrsd::electrum_client::ElectrumApi;
 use electrsd::ElectrsD;
 use ldk_node::config::{
 	AnchorChannelsConfig, AsyncPaymentsRole, EsploraSyncConfig, ForwardedPaymentTrackingMode,
-	ADDRESS_POOL_SIZE, DEFAULT_FULL_SCAN_STOP_GAP,
+	ADDRESS_POOL_SIZE, DEFAULT_FULL_SCAN_STOP_GAP, LSPS5_INTERCEPT_HOLD_TIMEOUT,
 };
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::LSPS2ServiceConfig;
@@ -61,9 +61,12 @@ use lightning::routing::gossip::{NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
 use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
+use lightning_liquidity::lsps5::service::LSPS5ServiceConfig;
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use log::LevelFilter;
 use serde_json::json;
+
+use crate::common::exponential_backoff_poll;
 
 /// Pops the next event, panicking unless it is a `SpliceNegotiationFailed` from the given
 /// counterparty, and returns its reason and parameters.
@@ -7717,7 +7720,6 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 	let channel_over_provisioning_ppm = 100_000;
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm,
 		channel_over_provisioning_ppm,
 		max_payment_size_msat: 1_000_000_000,
@@ -7732,7 +7734,7 @@ async fn do_lsps2_client_service_integration(client_trusts_lsp: bool) {
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 
@@ -8057,7 +8059,6 @@ async fn bolt12_lsps2_client_service_integration() {
 	let channel_opening_fee_ppm = 10_000;
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm,
 		channel_over_provisioning_ppm: 100_000,
 		max_payment_size_msat: 1_000_000_000,
@@ -8072,7 +8073,7 @@ async fn bolt12_lsps2_client_service_integration() {
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 
@@ -8537,7 +8538,6 @@ async fn do_lsps2_service_enforces_max_client_to_self_delay(
 
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm: 10_000,
 		channel_over_provisioning_ppm: 100_000,
 		max_payment_size_msat: 1_000_000_000,
@@ -8552,7 +8552,7 @@ async fn do_lsps2_service_enforces_max_client_to_self_delay(
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 
@@ -8633,7 +8633,6 @@ async fn lsps2_client_trusts_lsp() {
 	let channel_over_provisioning_ppm = 100_000;
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm,
 		channel_over_provisioning_ppm,
 		max_payment_size_msat: 1_000_000_000,
@@ -8648,7 +8647,7 @@ async fn lsps2_client_trusts_lsp() {
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 	let service_node_id = service_node.node_id();
@@ -8806,7 +8805,6 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 	let channel_over_provisioning_ppm = 100_000;
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm,
 		channel_over_provisioning_ppm,
 		max_payment_size_msat: 1_000_000_000,
@@ -8821,7 +8819,7 @@ async fn lsps2_lsp_trusts_client_but_client_does_not_claim() {
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
 
@@ -8950,7 +8948,6 @@ async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync 
 
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm: 10_000,
 		channel_over_provisioning_ppm: 100_000,
 		max_payment_size_msat: 1_000_000_000,
@@ -8965,7 +8962,7 @@ async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync 
 	let service_config = random_config();
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	let service_node = service_builder
 		.build_with_store(service_config.node_entropy.into(), service_store)
 		.unwrap();
@@ -10126,7 +10123,6 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 	let cheap_opening_fee_ppm = 10_000;
 	let cheap_cfg = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm: cheap_opening_fee_ppm,
 		channel_over_provisioning_ppm: 100_000,
 		max_payment_size_msat: 1_000_000_000,
@@ -10140,7 +10136,7 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 	let cheap_node_config = random_config();
 	setup_builder!(cheap_builder, cheap_node_config.node_config);
 	cheap_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	cheap_builder.enable_liquidity_provider(cheap_cfg);
+	cheap_builder.enable_liquidity_provider(Some(cheap_cfg), None, false);
 	let cheap = cheap_builder.build(cheap_node_config.node_entropy.into()).unwrap();
 	cheap.start().unwrap();
 	let cheap_id = cheap.node_id();
@@ -10149,7 +10145,6 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 	// Expensive LSP: 20_000 ppm.
 	let expensive_cfg = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm: 20_000,
 		channel_over_provisioning_ppm: 200_000,
 		max_payment_size_msat: 1_000_000_000,
@@ -10163,7 +10158,7 @@ async fn do_lsps2_multi_lsp_picks_cheapest(
 	let expensive_node_config = random_config();
 	setup_builder!(expensive_builder, expensive_node_config.node_config);
 	expensive_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	expensive_builder.enable_liquidity_provider(expensive_cfg);
+	expensive_builder.enable_liquidity_provider(Some(expensive_cfg), None, false);
 	let expensive = expensive_builder.build(expensive_node_config.node_entropy.into()).unwrap();
 	expensive.start().unwrap();
 	let expensive_id = expensive.node_id();
@@ -10433,7 +10428,6 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 	let channel_over_provisioning_ppm = 100_000;
 	let lsps2_service_config = LSPS2ServiceConfig {
 		require_token: None,
-		advertise_service: false,
 		channel_opening_fee_ppm,
 		channel_over_provisioning_ppm,
 		max_payment_size_msat: 1_000_000_000,
@@ -10449,7 +10443,7 @@ async fn lsps2_service_funding_fee_does_not_spend_anchor_reserve() {
 	let service_logs = Arc::new(CollectingLogWriter::new());
 	setup_builder!(service_builder, service_config.node_config);
 	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
-	service_builder.enable_liquidity_provider(lsps2_service_config);
+	service_builder.enable_liquidity_provider(Some(lsps2_service_config), None, false);
 	service_builder.set_custom_logger(service_logs.clone());
 	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
 	service_node.start().unwrap();
@@ -10762,4 +10756,674 @@ async fn wallet_birthday_margin_handles_short_chains() {
 			}
 		}
 	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_webhook_registration() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let sync_config = EsploraSyncConfig::default();
+
+	// Setup LSPS5 service provider node
+	let service_config = random_config();
+	setup_builder!(service_builder, service_config.node_config);
+	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	let lsps5_service_config = LSPS5ServiceConfig { max_webhooks_per_client: 2 };
+	service_builder.enable_liquidity_provider(None, Some(lsps5_service_config), false);
+	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
+	service_node.start().unwrap();
+	let service_node_id = service_node.node_id();
+	let service_addr = service_node.onchain_payment().new_address().unwrap();
+	let service_socket_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	// Setup LSPS5 client node
+	let client_config = random_config();
+	setup_builder!(client_builder, client_config.node_config);
+	client_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	client_builder.add_liquidity_source(service_node_id, service_socket_addr.clone(), None, false);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+	let client_node_id = client_node.node_id();
+	let client_addr = client_node.onchain_payment().new_address().unwrap();
+
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		vec![service_addr, client_addr],
+		Amount::from_sat(10_000_000),
+	)
+	.await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+
+	let lsps5_client = client_node.liquidity().lsps5();
+
+	// Invalid app names and URLs are rejected before anything is sent to the LSP.
+	assert_eq!(
+		lsps5_client
+			.set_webhook("a".repeat(65), "https://example.com/webhook".to_string(), service_node_id)
+			.err(),
+		Some(NodeError::LiquidityWebhookInvalid),
+		"Expected an error for an app name longer than 64 bytes"
+	);
+	assert_eq!(
+		lsps5_client
+			.set_webhook(
+				"test-app".to_string(),
+				"http://example.com/webhook".to_string(),
+				service_node_id
+			)
+			.err(),
+		Some(NodeError::LiquidityWebhookInvalid),
+		"Expected an error for a webhook URL that doesn't use https"
+	);
+
+	// The LSP only accepts registrations from clients it has prior activity with, and we don't have
+	// a channel with it yet.
+	assert_eq!(
+		lsps5_client
+			.set_webhook(
+				"test-app".to_string(),
+				"https://example.com/webhook".to_string(),
+				service_node_id
+			)
+			.err(),
+		Some(NodeError::LiquidityWebhookNoPriorActivity),
+		"Expected an error when registering without prior activity"
+	);
+
+	open_channel(&client_node, &service_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, client_node.node_id());
+
+	// Test webhook registration
+	let app_name_1 = "test-app".to_string();
+	let webhook_url_1 = "https://example.com/webhook".to_string();
+
+	// Register first webhook
+	let response = lsps5_client
+		.set_webhook(app_name_1.clone(), webhook_url_1.clone(), service_node_id)
+		.expect("Failed to register webhook");
+	assert_eq!(response.num_webhooks, 1, "Expected 1 webhook after first registration");
+	assert_eq!(response.max_webhooks, 2, "Expected max_webhooks to be 2");
+	assert!(!response.no_change, "Expected no_change to be false for new registration");
+
+	// Register second webhook with different app name
+	let app_name_2 = "test-app-2".to_string();
+	let webhook_url_2 = "https://example.com/webhook-2".to_string();
+	let response = lsps5_client
+		.set_webhook(app_name_2.clone(), webhook_url_2.clone(), service_node_id)
+		.expect("Failed to register second webhook");
+	assert_eq!(response.num_webhooks, 2, "Expected 2 webhooks after second registration");
+	assert_eq!(response.max_webhooks, 2, "Expected max_webhooks to be 2");
+	assert!(!response.no_change, "Expected no_change to be false for new registration");
+
+	// Register the same webhook again - should return no_change=true
+	let response = lsps5_client
+		.set_webhook(app_name_2.clone(), webhook_url_2.clone(), service_node_id)
+		.expect("Failed to re-register webhook");
+	assert_eq!(response.num_webhooks, 2, "Expected 2 webhooks after re-registering same webhook");
+	assert_eq!(response.max_webhooks, 2, "Expected max_webhooks to be 2");
+	assert!(response.no_change, "Expected no_change to be true for duplicate registration");
+
+	// Attempt to register a third webhook - should fail due to max_webhooks_per_client=2
+	let app_name_3 = "test-app-3".to_string();
+	let webhook_url_3 = "https://example.com/webhook-3".to_string();
+	let response =
+		lsps5_client.set_webhook(app_name_3.clone(), webhook_url_3.clone(), service_node_id);
+	assert_eq!(
+		response.err(),
+		Some(NodeError::LiquidityWebhookLimitExceeded),
+		"Expected error when exceeding max webhooks"
+	);
+
+	// List registered webhooks
+	let registered_webhooks =
+		lsps5_client.list_webhooks(service_node_id).expect("Failed to list webhooks");
+	assert_eq!(registered_webhooks.app_names.len(), 2, "Expected 2 registered webhooks");
+	assert!(
+		registered_webhooks.app_names.iter().any(|name| name.as_str() == app_name_1),
+		"Expected app_name_1 in registered webhooks"
+	);
+	assert!(
+		registered_webhooks.app_names.iter().any(|name| name.as_str() == app_name_2),
+		"Expected app_name_2 in registered webhooks"
+	);
+	assert_eq!(registered_webhooks.max_webhooks, 2, "Expected max_webhooks to be 2");
+
+	// Attempt to delete non-existing webhook - should fail
+	let non_existing_app_name = "non-existing-app".to_string();
+	let response = lsps5_client.remove_webhook(non_existing_app_name.clone(), service_node_id);
+	assert_eq!(
+		response.err(),
+		Some(NodeError::LiquidityWebhookAppNameNotFound),
+		"Expected error when removing non-existing webhook"
+	);
+
+	// Delete a registered webhook
+	lsps5_client
+		.remove_webhook(app_name_1.clone(), service_node_id)
+		.expect("Failed to delete first webhook");
+
+	// Verify webhook was deleted
+	let registered_webhooks = lsps5_client
+		.list_webhooks(service_node_id)
+		.expect("Failed to list webhooks after deletion");
+	assert_eq!(registered_webhooks.app_names.len(), 1, "Expected 1 webhook after deletion");
+	assert!(
+		registered_webhooks.app_names.iter().any(|name| name.as_str() == app_name_2),
+		"Expected app_name_2 to remain after deletion"
+	);
+	assert!(
+		!registered_webhooks.app_names.iter().any(|name| name.as_str() == app_name_1),
+		"Expected app_name_1 to be removed"
+	);
+
+	// Requests targeting an LSP we don't know about should fail rather than silently fall back to
+	// another LSP.
+	let unknown_node_id = client_node_id;
+	assert_eq!(
+		lsps5_client.list_webhooks(unknown_node_id).err(),
+		Some(NodeError::LiquiditySourceUnavailable),
+		"Expected an error when targeting a node that is not a configured LSPS5 LSP"
+	);
+	assert_eq!(
+		lsps5_client.set_webhook(app_name_1.clone(), webhook_url_1.clone(), unknown_node_id).err(),
+		Some(NodeError::LiquiditySourceUnavailable),
+		"Expected an error when targeting a node that is not a configured LSPS5 LSP"
+	);
+
+	// A node that isn't running the LSPS5 service can't notify anyone.
+	assert_eq!(
+		client_node
+			.liquidity()
+			.lsps5_service()
+			.notify_liquidity_management_request(service_node_id)
+			.err(),
+		Some(NodeError::LiquiditySourceUnavailable),
+		"Expected an error when notifying without a configured LSPS5 service"
+	);
+
+	// Test service-side notifications.
+	let lsps5_service = service_node.liquidity().lsps5_service();
+
+	// The client is connected, so there's no need to wake it and the call is a no-op.
+	lsps5_service
+		.notify_liquidity_management_request(client_node_id)
+		.expect("notify_liquidity_management_request failed for a connected client");
+
+	// Notifications only go to offline clients, so take the client offline and wait for the
+	// service to observe the disconnect.
+	client_node.stop().unwrap();
+	exponential_backoff_poll(|| {
+		let connected =
+			service_node.list_peers().iter().any(|p| p.node_id == client_node_id && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	lsps5_service
+		.notify_liquidity_management_request(client_node_id)
+		.expect("notify_liquidity_management_request failed");
+
+	// Notifications are rate limited per client, so an immediate second notification is rejected.
+	assert_eq!(
+		lsps5_service.notify_liquidity_management_request(client_node_id).err(),
+		Some(NodeError::LiquidityNotifyWebhookRateLimited),
+		"Expected the notification to be rate limited"
+	);
+
+	service_node.stop().unwrap();
+
+	// Neither handle can be used once its node is stopped.
+	assert_eq!(
+		lsps5_client.list_webhooks(service_node_id).err(),
+		Some(NodeError::NotRunning),
+		"Expected an error when using the client handle of a stopped node"
+	);
+	assert_eq!(
+		lsps5_service.notify_liquidity_management_request(client_node_id).err(),
+		Some(NodeError::NotRunning),
+		"Expected an error when using the service handle of a stopped node"
+	);
+}
+
+/// Sets up an LSPS5 service, also offering LSPS2 if `lsps2_service_config` is given, a client of
+/// it, and a payer with a channel to the service, all funded on-chain. Webhook notifications leave
+/// no trace in any store, so the service's logs are returned for tests to observe them through.
+async fn setup_lsps5_nodes(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, lsps2_service_config: Option<LSPS2ServiceConfig>,
+) -> (TestNode, TestNode, TestNode, Arc<CollectingLogWriter>) {
+	setup_lsps5_nodes_with_client_config(bitcoind, electrsd, lsps2_service_config, random_config())
+		.await
+}
+
+async fn setup_lsps5_nodes_with_client_config(
+	bitcoind: &BitcoinD, electrsd: &ElectrsD, lsps2_service_config: Option<LSPS2ServiceConfig>,
+	client_config: TestConfig,
+) -> (TestNode, TestNode, TestNode, Arc<CollectingLogWriter>) {
+	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
+	let mut sync_config = EsploraSyncConfig::default();
+	sync_config.background_sync_config = None;
+
+	let service_logger = Arc::new(CollectingLogWriter::new());
+	let service_config = random_config();
+	setup_builder!(service_builder, service_config.node_config);
+	service_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	service_builder.set_custom_logger(service_logger.clone());
+	service_builder.enable_liquidity_provider(
+		lsps2_service_config,
+		Some(LSPS5ServiceConfig { max_webhooks_per_client: 2 }),
+		false,
+	);
+	let service_node = service_builder.build(service_config.node_entropy.into()).unwrap();
+	service_node.start().unwrap();
+	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
+
+	setup_builder!(client_builder, client_config.node_config);
+	client_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	client_builder.add_liquidity_source(service_node.node_id(), service_addr, None, false);
+	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
+	client_node.start().unwrap();
+
+	let payer_config = random_config();
+	setup_builder!(payer_builder, payer_config.node_config);
+	payer_builder.set_chain_source_esplora(esplora_url.clone(), Some(sync_config));
+	let payer_node = payer_builder.build(payer_config.node_entropy.into()).unwrap();
+	payer_node.start().unwrap();
+
+	let addrs = vec![
+		service_node.onchain_payment().new_address().unwrap(),
+		client_node.onchain_payment().new_address().unwrap(),
+		payer_node.onchain_payment().new_address().unwrap(),
+	];
+	premine_and_distribute_funds(
+		&bitcoind.client,
+		&electrsd.client,
+		addrs,
+		Amount::from_sat(10_000_000),
+	)
+	.await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+
+	open_channel(&payer_node, &service_node, 5_000_000, false, electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	payer_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(payer_node, service_node.node_id());
+	expect_channel_ready_event!(service_node, payer_node.node_id());
+
+	(service_node, client_node, payer_node, service_logger)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_payment_incoming_notification() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+
+	// LSPS2 is enabled alongside LSPS5 so this also covers intercept dispatch: HTLCs for one of
+	// our channels must go to LSPS5 even while LSPS2 intercepts its own SCIDs.
+	let lsps2_service_config = LSPS2ServiceConfig {
+		require_token: None,
+		channel_opening_fee_ppm: 0,
+		channel_over_provisioning_ppm: 100_000,
+		max_payment_size_msat: 1_000_000_000,
+		min_payment_size_msat: 0,
+		min_channel_lifetime: 100,
+		min_channel_opening_fee_msat: 0,
+		max_client_to_self_delay: 1024,
+		client_trusts_lsp: false,
+		disable_client_reserve: false,
+	};
+	let (service_node, client_node, payer_node, service_logger) =
+		setup_lsps5_nodes(&bitcoind, &electrsd, Some(lsps2_service_config)).await;
+
+	// Opened service -> client so the LSP has outbound liquidity towards the client, leaving the
+	// client being offline as the only reason the forward below can fail.
+	open_channel(&service_node, &client_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+
+	// The LSP only accepts registrations from clients it has prior activity with, which the channel
+	// opened above satisfies.
+	client_node
+		.liquidity()
+		.lsps5()
+		.set_webhook(
+			"test-app".to_string(),
+			"https://127.0.0.1:1/webhook".to_string(),
+			service_node.node_id(),
+		)
+		.expect("Failed to register webhook");
+
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("lsps5")).unwrap()).into();
+	let invoice = client_node
+		.bolt11_payment()
+		.receive(100_000_000, &invoice_description, 1024)
+		.expect("Failed to create invoice");
+
+	// Stopped rather than just disconnected so that the client cannot reconnect on its own.
+	client_node.stop().unwrap();
+
+	// Wait for the service to observe the disconnect, so the payment does not race against a
+	// channel that still looks live.
+	exponential_backoff_poll(|| {
+		let connected = service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	// Not waiting on the payment to resolve: the forward failure we trigger on happens on the first
+	// attempt, while the payer keeps retrying in the background.
+	payer_node.bolt11_payment().send(&invoice, None).unwrap();
+
+	// Matching on the method keeps this distinct from the `lsps5.webhook_registered` notification
+	// the registration above already sent.
+	let notification_sent = service_logger.wait_for("LSPS5PaymentIncoming").await;
+	assert!(
+		notification_sent,
+		"Expected an HTLC held for an offline client to trigger a payment_incoming notification."
+	);
+
+	service_node.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_onion_message_incoming_notification() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (service_node, client_node, payer_node, service_logger) =
+		setup_lsps5_nodes(&bitcoind, &electrsd, None).await;
+
+	open_channel(&service_node, &client_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	client_node
+		.liquidity()
+		.lsps5()
+		.set_webhook(
+			"test-app".to_string(),
+			"https://127.0.0.1:1/webhook".to_string(),
+			service_node.node_id(),
+		)
+		.expect("Failed to register webhook");
+
+	// With the LSP as its only peer, the client uses it as the introduction node of the offer's
+	// blinded paths, so the payer's invoice request has to go through the LSP.
+	let offer = client_node.bolt12_payment().receive(100_000_000, "lsps5", None, None).unwrap();
+
+	// Stopped rather than just disconnected so that the client cannot reconnect on its own.
+	client_node.stop().unwrap();
+	exponential_backoff_poll(|| {
+		let connected = service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	// Paying the offer starts with an invoice request onion message to the client, which the LSP
+	// has to hold until the client is back. Not waiting on the payment, which can't complete.
+	payer_node.bolt12_payment().send(&offer, None, None, None).unwrap();
+
+	let notification_sent = service_logger.wait_for("LSPS5OnionMessageIncoming").await;
+	assert!(
+		notification_sent,
+		"Expected an onion message held for an offline client to trigger an onion_message_incoming notification."
+	);
+
+	service_node.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_expiry_soon_notification() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let mut client_config = random_config();
+	// Lets the client accept a payment for a hash it doesn't know the preimage of, so that it can
+	// leave the HTLC pending by never claiming it.
+	client_config.node_config.manually_handle_unknown_bolt11_payments = true;
+	let (service_node, client_node, payer_node, service_logger) =
+		setup_lsps5_nodes_with_client_config(&bitcoind, &electrsd, None, client_config).await;
+	let client_node_id = client_node.node_id();
+
+	open_channel(&service_node, &client_node, 5_000_000, false, &electrsd).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(service_node, client_node.node_id());
+	expect_channel_ready_event!(client_node, service_node.node_id());
+	client_node
+		.liquidity()
+		.lsps5()
+		.set_webhook(
+			"test-app".to_string(),
+			"https://127.0.0.1:1/webhook".to_string(),
+			service_node.node_id(),
+		)
+		.expect("Failed to register webhook");
+
+	// The client doesn't claim the payment, which leaves the HTLC on the LSP's channel to the
+	// client pending.
+	let amount_msat = 100_000_000;
+	let payment_hash = PaymentHash::from(PaymentPreimage([42; 32]));
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("lsps5")).unwrap()).into();
+	let invoice = client_node
+		.bolt11_payment()
+		.receive_for_hash(amount_msat, &invoice_description, 3600, payment_hash)
+		.unwrap();
+	payer_node.bolt11_payment().send(&invoice, None).unwrap();
+	expect_payment_claimable_event!(client_node, payment_hash, amount_msat);
+
+	// Stopped rather than just disconnected so that the client cannot reconnect on its own.
+	client_node.stop().unwrap();
+	exponential_backoff_poll(|| {
+		let connected = service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	let htlc_expiry = service_node
+		.list_channels()
+		.iter()
+		.find(|c| c.counterparty.node_id == client_node_id)
+		.and_then(|c| c.pending_outbound_htlcs.first().map(|htlc| htlc.cltv_expiry))
+		.expect("Expected an HTLC pending towards the client");
+
+	// bLIP-55 only allows `expiry_soon` once the HTLC is within 24 blocks of its deadline.
+	let current_height = service_node.status().current_best_block.height;
+	let blocks_to_mine = (htlc_expiry - 24).saturating_sub(current_height) as usize;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, blocks_to_mine).await;
+	service_node.sync_wallets().unwrap();
+
+	// The LSP checks for expiring HTLCs once a minute, so allow for up to two checks. The deadline
+	// we report for an outbound HTLC is its `cltv_expiry`.
+	let expected_notification = format!("LSPS5ExpirySoon {{ timeout: {} }}", htlc_expiry);
+	let notification_sent = tokio::time::timeout(Duration::from_secs(150), async {
+		while !service_logger.contains(&expected_notification) {
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.is_ok();
+	assert!(
+		notification_sent,
+		"Expected an HTLC nearing expiry on an offline client's channel to trigger an expiry_soon notification."
+	);
+
+	service_node.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_intercepted_htlc_hold() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let (service_node, client_node, payer_node, service_logger) =
+		setup_lsps5_nodes(&bitcoind, &electrsd, None).await;
+	let service_node_id = service_node.node_id();
+
+	// The client opens its channel so that it reconnects to the LSP as soon as it's restarted. Half
+	// the funds are pushed to the LSP so it can forward payments to the client.
+	open_channel_push_amt(
+		&client_node,
+		&service_node,
+		5_000_000,
+		Some(2_500_000_000),
+		false,
+		&electrsd,
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
+	service_node.sync_wallets().unwrap();
+	client_node.sync_wallets().unwrap();
+	expect_channel_ready_event!(client_node, service_node_id);
+	expect_channel_ready_event!(service_node, client_node.node_id());
+
+	client_node
+		.liquidity()
+		.lsps5()
+		.set_webhook(
+			"test-app".to_string(),
+			"https://127.0.0.1:1/webhook".to_string(),
+			service_node_id,
+		)
+		.expect("Failed to register webhook");
+
+	let amount_msat = 100_000_000;
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("lsps5")).unwrap());
+
+	// A payment to an offline client is held, and forwarded once the client comes back online.
+	let invoice = client_node
+		.bolt11_payment()
+		.receive(amount_msat, &invoice_description.clone().into(), 3600)
+		.unwrap();
+	// Stopped rather than just disconnected so that the client cannot reconnect on its own.
+	client_node.stop().unwrap();
+	exponential_backoff_poll(|| {
+		let connected = service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	let payment_id = payer_node.bolt11_payment().send(&invoice, None).unwrap();
+	let notification_sent = service_logger.wait_for("LSPS5PaymentIncoming").await;
+	assert!(notification_sent, "Expected the HTLC to be held for the offline client.");
+
+	client_node.start().unwrap();
+	expect_payment_received_event!(client_node, amount_msat);
+	expect_payment_successful_event!(payer_node, payment_id, None);
+
+	// A payment to a client that stays offline is failed back once the hold expires.
+	let invoice = client_node
+		.bolt11_payment()
+		.receive(amount_msat, &invoice_description.into(), 3600)
+		.unwrap();
+	client_node.stop().unwrap();
+	exponential_backoff_poll(|| {
+		let connected = service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	let sent_at = std::time::Instant::now();
+	payer_node.bolt11_payment().send(&invoice, None).unwrap();
+	expect_event!(payer_node, PaymentFailed);
+	assert!(
+		sent_at.elapsed() >= LSPS5_INTERCEPT_HOLD_TIMEOUT,
+		"Expected the HTLC to be held before being failed back."
+	);
+
+	service_node.stop().unwrap();
+	payer_node.stop().unwrap();
+}
+
+/// A JIT channel payment to an offline client fails as in
+/// [`lsps2_service_fails_payment_if_client_is_disconnected`], but with LSPS5 also enabled the LSP
+/// first wakes the client through its webhook, so that the client is online if the payment is
+/// retried. The client registers that webhook without having a channel with the LSP, as its
+/// in-flight LSPS2 request counts as prior activity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps5_jit_channel_payment_incoming_notification() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let lsps2_service_config = LSPS2ServiceConfig {
+		require_token: None,
+		channel_opening_fee_ppm: 10_000,
+		channel_over_provisioning_ppm: 100_000,
+		max_payment_size_msat: 1_000_000_000,
+		min_payment_size_msat: 0,
+		min_channel_lifetime: 100,
+		min_channel_opening_fee_msat: 1_000,
+		max_client_to_self_delay: 1024,
+		client_trusts_lsp: false,
+		disable_client_reserve: false,
+	};
+	let (service_node, client_node, payer_node, service_logger) =
+		setup_lsps5_nodes(&bitcoind, &electrsd, Some(lsps2_service_config)).await;
+
+	let invoice_description =
+		Bolt11InvoiceDescription::Direct(Description::new(String::from("lsps5")).unwrap()).into();
+	let jit_invoice = client_node
+		.bolt11_payment()
+		.receive_via_jit_channel(100_000_000, &invoice_description, 1024)
+		.unwrap();
+
+	client_node
+		.liquidity()
+		.lsps5()
+		.set_webhook(
+			"test-app".to_string(),
+			"https://127.0.0.1:1/webhook".to_string(),
+			service_node.node_id(),
+		)
+		.expect("Failed to register webhook");
+
+	// Stopped rather than just disconnected so that the client cannot reconnect on its own.
+	client_node.stop().unwrap();
+	exponential_backoff_poll(|| {
+		let connected = service_node
+			.list_peers()
+			.iter()
+			.any(|p| p.node_id == client_node.node_id() && p.is_connected);
+		(!connected).then_some(())
+	})
+	.await;
+
+	// The LSP can't open the JIT channel to the offline client, so it wakes it instead. Not waiting
+	// on the payment, which fails.
+	payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+
+	let notification_sent = service_logger.wait_for("LSPS5PaymentIncoming").await;
+	assert!(
+		notification_sent,
+		"Expected a JIT channel payment to an offline client to trigger a payment_incoming notification."
+	);
+
+	service_node.stop().unwrap();
+	payer_node.stop().unwrap();
 }
