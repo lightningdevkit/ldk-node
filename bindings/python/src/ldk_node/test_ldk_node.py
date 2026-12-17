@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import tempfile
 import time
@@ -271,6 +272,25 @@ class TestLdkNode(unittest.TestCase):
         time.sleep(3)
         esplora_endpoint = get_esplora_endpoint()
         mine_and_wait(esplora_endpoint, 1)
+
+    def test_unified_onchain_send(self):
+        endpoint = get_esplora_endpoint()
+        with tempfile.TemporaryDirectory() as storage_dir:
+            node = setup_node(storage_dir, endpoint, [])
+            node.start()
+            try:
+                funding_txid = send_to_address(node.onchain_payment().new_address(), 100_000)
+                wait_for_tx(endpoint, funding_txid)
+                mine_and_wait(endpoint, 1)
+                node.sync_wallets()
+
+                address = bitcoin_cli("getnewaddress").strip()
+                uri = f"bitcoin:{address}?amount=0.0001"
+                result = asyncio.run(node.unified_payment().send(uri, None, None))
+                self.assertIsInstance(result, UnifiedPaymentResult.ONCHAIN)
+                wait_for_tx(endpoint, result.txid)
+            finally:
+                node.stop()
 
     def test_spontaneous_payment(self):
         """Spontaneous payment test in python: keysend after channel ready."""

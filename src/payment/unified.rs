@@ -28,12 +28,14 @@ use lightning::ln::channelmanager::PaymentId;
 use lightning::offers::offer::Offer as LdkOffer;
 use lightning::routing::router::RouteParametersConfig;
 use lightning_invoice::{Bolt11Invoice, Bolt11InvoiceDescription, Description};
+use tokio_util::context::TokioContext;
 
 use crate::config::HRN_RESOLUTION_TIMEOUT_SECS;
 use crate::error::Error;
 use crate::ffi::maybe_wrap;
 use crate::logger::{log_debug, log_error, LdkLogger, Logger};
 use crate::payment::{Bolt11Payment, Bolt12Payment, HRNResolver, OnchainPayment};
+use crate::runtime::Runtime;
 use crate::Config;
 
 type Uri<'a> = bip21::Uri<'a, NetworkChecked, Extras>;
@@ -75,6 +77,7 @@ pub struct UnifiedPayment {
 	config: Arc<Config>,
 	is_running: Arc<RwLock<bool>>,
 	logger: Arc<Logger>,
+	runtime: Arc<Runtime>,
 	hrn_resolver: HRNResolver,
 	#[cfg(hrn_tests)]
 	test_offer: std::sync::Mutex<Option<Offer>>,
@@ -84,7 +87,7 @@ impl UnifiedPayment {
 	pub(crate) fn new(
 		onchain_payment: Arc<OnchainPayment>, bolt11_invoice: Arc<Bolt11Payment>,
 		bolt12_payment: Arc<Bolt12Payment>, config: Arc<Config>, is_running: Arc<RwLock<bool>>,
-		logger: Arc<Logger>, hrn_resolver: HRNResolver,
+		logger: Arc<Logger>, runtime: Arc<Runtime>, hrn_resolver: HRNResolver,
 	) -> Self {
 		#[cfg(hrn_tests)]
 		let _ = config;
@@ -97,6 +100,7 @@ impl UnifiedPayment {
 			config,
 			is_running,
 			logger,
+			runtime,
 			hrn_resolver,
 			#[cfg(hrn_tests)]
 			test_offer: std::sync::Mutex::new(None),
@@ -194,6 +198,17 @@ impl UnifiedPayment {
 	/// [BIP 21]: https://github.com/bitcoin/bips/blob/master/bip-0021.mediawiki
 	/// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
 	pub async fn send(
+		&self, uri_str: &str, amount_msat: Option<u64>,
+		route_parameters: Option<RouteParametersConfig>,
+	) -> Result<UnifiedPaymentResult, Error> {
+		// Language bindings can poll this future outside Tokio.
+		let send = self.send_inner(uri_str, amount_msat, route_parameters);
+		TokioContext::new(send, self.runtime.handle().clone()).await
+	}
+}
+
+impl UnifiedPayment {
+	async fn send_inner(
 		&self, uri_str: &str, amount_msat: Option<u64>,
 		route_parameters: Option<RouteParametersConfig>,
 	) -> Result<UnifiedPaymentResult, Error> {

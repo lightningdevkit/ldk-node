@@ -1294,6 +1294,7 @@ impl Node {
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.logger),
+			Arc::clone(&self.runtime),
 			self.hrn_resolver.clone(),
 		)
 	}
@@ -1319,6 +1320,7 @@ impl Node {
 			Arc::clone(&self.config),
 			Arc::clone(&self.is_running),
 			Arc::clone(&self.logger),
+			Arc::clone(&self.runtime),
 			self.hrn_resolver.clone(),
 		))
 	}
