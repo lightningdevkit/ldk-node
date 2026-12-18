@@ -20,6 +20,7 @@ use lightning::ln::outbound_payment::{Bolt11PaymentError, RetryableSendFailure};
 use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
 use lightning_invoice::{
 	Bolt11Invoice as LdkBolt11Invoice, Bolt11InvoiceDescription as LdkBolt11InvoiceDescription,
+	Currency,
 };
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
@@ -152,12 +153,32 @@ impl Bolt11Payment {
 	}
 }
 
+fn validate_invoice_network(
+	invoice: &LdkBolt11Invoice, network: bitcoin::Network, logger: &Logger,
+) -> Result<(), Error> {
+	if invoice.currency() != Currency::from(network) {
+		log_error!(
+			logger,
+			"Failed to send payment: invoice currency {:?} does not match configured network {:?}",
+			invoice.currency(),
+			network
+		);
+		return Err(Error::InvalidNetwork);
+	}
+	Ok(())
+}
+
 impl Bolt11Payment {
+	fn check_invoice_network(&self, invoice: &LdkBolt11Invoice) -> Result<(), Error> {
+		validate_invoice_network(invoice, self.config.network, &self.logger)
+	}
+
 	fn send_internal(
 		&self, invoice: &LdkBolt11Invoice, amount_msat: Option<u64>,
 		route_parameters: Option<RouteParametersConfig>,
 		declared_total_mpp_value_msat_override: Option<u64>, invalid_amount_log: &'static str,
 	) -> Result<PaymentId, Error> {
+		self.check_invoice_network(invoice)?;
 		let payment_hash = invoice.payment_hash();
 		let payment_id = PaymentId(invoice.payment_hash().0);
 		if let Some(payment) = self.runtime.block_on(self.payment_store.get(&payment_id))? {
@@ -781,6 +802,7 @@ impl Bolt11Payment {
 		}
 
 		let invoice = maybe_deref(invoice);
+		self.check_invoice_network(invoice)?;
 		let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
 
 		let amount_msat = invoice.amount_milli_satoshis().ok_or_else(|| {
@@ -826,6 +848,7 @@ impl Bolt11Payment {
 		}
 
 		let invoice = maybe_deref(invoice);
+		self.check_invoice_network(invoice)?;
 		let payment_params = PaymentParameters::from_bolt11_invoice(invoice);
 
 		if let Some(invoice_amount_msat) = invoice.amount_milli_satoshis() {
@@ -857,5 +880,69 @@ impl Bolt11Payment {
 			})?;
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use bitcoin::secp256k1::{Secp256k1, SecretKey};
+	use bitcoin::Network;
+	use lightning_invoice::{Currency, InvoiceBuilder};
+
+	use super::*;
+	use crate::logger::LogWriter;
+
+	struct NoopLogWriter;
+	impl LogWriter for NoopLogWriter {
+		fn log(&self, _record: crate::logger::LogRecord) {}
+	}
+
+	fn build_test_invoice(currency: Currency) -> LdkBolt11Invoice {
+		let secp = Secp256k1::new();
+		let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+		let payment_hash = PaymentHash([0x11; 32]);
+		let payment_secret = lightning_types::payment::PaymentSecret([0x22; 32]);
+		InvoiceBuilder::new(currency)
+			.description("network check test".to_string())
+			.payment_hash(payment_hash)
+			.payment_secret(payment_secret)
+			.current_timestamp()
+			.min_final_cltv_expiry_delta(144)
+			.amount_milli_satoshis(10_000)
+			.build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+			.unwrap()
+	}
+
+	#[test]
+	fn rejects_invoice_for_different_network() {
+		let logger = Logger::new_custom_writer(Arc::new(NoopLogWriter));
+
+		let mainnet_inv = build_test_invoice(Currency::Bitcoin);
+		let testnet_inv = build_test_invoice(Currency::BitcoinTestnet);
+		let regtest_inv = build_test_invoice(Currency::Regtest);
+		let signet_inv = build_test_invoice(Currency::Signet);
+
+		assert!(validate_invoice_network(&mainnet_inv, Network::Bitcoin, &logger).is_ok());
+		assert!(validate_invoice_network(&testnet_inv, Network::Testnet, &logger).is_ok());
+		assert!(validate_invoice_network(&testnet_inv, Network::Testnet4, &logger).is_ok());
+		assert!(validate_invoice_network(&regtest_inv, Network::Regtest, &logger).is_ok());
+		assert!(validate_invoice_network(&signet_inv, Network::Signet, &logger).is_ok());
+
+		assert_eq!(
+			validate_invoice_network(&testnet_inv, Network::Regtest, &logger),
+			Err(Error::InvalidNetwork)
+		);
+		assert_eq!(
+			validate_invoice_network(&mainnet_inv, Network::Regtest, &logger),
+			Err(Error::InvalidNetwork)
+		);
+		assert_eq!(
+			validate_invoice_network(&testnet_inv, Network::Bitcoin, &logger),
+			Err(Error::InvalidNetwork)
+		);
+		assert_eq!(
+			validate_invoice_network(&regtest_inv, Network::Bitcoin, &logger),
+			Err(Error::InvalidNetwork)
+		);
 	}
 }
