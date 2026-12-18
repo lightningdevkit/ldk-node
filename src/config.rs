@@ -225,6 +225,9 @@ pub(crate) const LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY: Duration = Duration::f
 // thereafter until every configured LSP has been discovered.
 pub(crate) const LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 
+// The maximum number of listening or announcement addresses. LDK panics when announcing more.
+pub(crate) const MAX_NODE_ADDRESSES: usize = 100;
+
 /// The mode used for tracking forwarded payments.
 ///
 /// In either mode, a forward is tracked only when it has exactly one incoming HTLC and one outgoing
