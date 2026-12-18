@@ -848,7 +848,7 @@ where
 					.connect_peer_if_necessary(peer_info.node_id, peer_info.address.clone())
 					.await
 				{
-					Ok(()) => {
+					Ok(_) => {
 						if peer_store.get_peer(&peer_info.node_id).is_none() || has_other_channels()
 						{
 							return;
@@ -2706,7 +2706,7 @@ where
 				let future = async move {
 					for addr in &addresses {
 						match spawn_cm.connect_peer_if_necessary(node_id, addr.clone()).await {
-							Ok(()) => {
+							Ok(_) => {
 								return;
 							},
 							Err(e) => {
