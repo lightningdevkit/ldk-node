@@ -59,6 +59,7 @@ pub(crate) enum DataStoreUpdateResult {
 	Updated,
 	Unchanged,
 	NotFound,
+	PredicateFailed,
 }
 
 /// How many of a namespace's objects a [`DataStore`] keeps in memory.
@@ -792,12 +793,24 @@ where
 
 	/// Applies `update` to the object stored under its id.
 	pub(crate) async fn update(&self, update: SO::Update) -> Result<DataStoreUpdateResult, Error> {
+		self.update_if(update, |_| true).await
+	}
+
+	/// Applies `update` to the object stored under its id only while `predicate` holds for it.
+	/// Like [`Self::remove_if`], the read, the predicate, and the write share one critical
+	/// section of the mutation lock.
+	pub(crate) async fn update_if<F: FnOnce(&SO) -> bool>(
+		&self, update: SO::Update, predicate: F,
+	) -> Result<DataStoreUpdateResult, Error> {
 		let _guard = self.mutation_lock.write().await;
 
 		let id = update.id();
 		let Some(mut updated_object) = self.lookup(&id).await? else {
 			return Ok(DataStoreUpdateResult::NotFound);
 		};
+		if !predicate(&updated_object) {
+			return Ok(DataStoreUpdateResult::PredicateFailed);
+		}
 		if !updated_object.update(update) {
 			return Ok(DataStoreUpdateResult::Unchanged);
 		}
@@ -1225,6 +1238,32 @@ mod tests {
 		// An absent entry is not an error; there is just nothing to remove.
 		let result = data_store.remove_if(&id, |_| true).await;
 		assert_eq!(Ok(false), result);
+	}
+
+	#[tokio::test]
+	async fn update_if_only_updates_while_the_predicate_holds() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let logger = Arc::new(TestLogger::new());
+		let id = TestObjectId { id: [42u8; 4] };
+		let existing_object = TestObject::new(id, [23u8; 3]);
+		let data_store: DataStore<TestObject, Arc<TestLogger>> = DataStore::new(
+			vec![existing_object],
+			KeepAllEntries,
+			TEST_PRIMARY_NAMESPACE.to_string(),
+			TEST_SECONDARY_NAMESPACE.to_string(),
+			store,
+			logger,
+		);
+
+		let update = TestObjectUpdate { id, data: [24u8; 3], extra: None };
+		let result = data_store.update_if(update, |object| object.data != [23u8; 3]).await;
+		assert_eq!(Ok(DataStoreUpdateResult::PredicateFailed), result);
+		assert_eq!(Some(existing_object), data_store.get(&id).await.unwrap());
+
+		let update = TestObjectUpdate { id, data: [24u8; 3], extra: None };
+		let result = data_store.update_if(update, |object| object.data == [23u8; 3]).await;
+		assert_eq!(Ok(DataStoreUpdateResult::Updated), result);
+		assert_eq!([24u8; 3], data_store.get(&id).await.unwrap().unwrap().data);
 	}
 
 	#[tokio::test]
