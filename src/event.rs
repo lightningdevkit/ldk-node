@@ -1070,9 +1070,13 @@ where
 				let cur_height = self.channel_manager.current_best_block().height;
 				let locktime = LockTime::from_height(cur_height).unwrap_or(LockTime::ZERO);
 
-				// Look up and remove any pending fee-rate override for this channel.
-				let fee_rate_override =
-					self.pending_funding_fee_rates.lock().expect("lock").remove(&user_channel_id);
+				// Look up any pending fee-rate override for this channel.
+				let fee_rate_override = self
+					.pending_funding_fee_rates
+					.lock()
+					.expect("lock")
+					.get(&user_channel_id)
+					.copied();
 
 				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
@@ -1244,6 +1248,9 @@ where
 							});
 					},
 				}
+
+				// Only drop the override now, as a replayed event needs it again.
+				self.pending_funding_fee_rates.lock().expect("lock").remove(&user_channel_id);
 			},
 			LdkEvent::FundingTxBroadcastSafe {
 				channel_id,
