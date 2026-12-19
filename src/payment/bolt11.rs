@@ -25,7 +25,7 @@ use lightning_types::payment::{PaymentHash, PaymentPreimage};
 
 use crate::config::{apply_route_parameters_config, Config};
 use crate::connection::ConnectionManager;
-use crate::data_store::DataStoreUpdateResult;
+use crate::data_store::UpdatableObject;
 use crate::error::Error;
 use crate::ffi::{maybe_deref, maybe_try_convert_enum, maybe_wrap};
 use crate::liquidity::LiquiditySource;
@@ -431,8 +431,8 @@ impl Bolt11Payment {
 	/// failed back, e.g., if the correct preimage can't be retrieved in time before the claim
 	/// deadline has been reached.
 	///
-	/// Will check that the payment is known before failing the payment, and will return an error
-	/// otherwise.
+	/// Will check that the payment is known, inbound, and hasn't succeeded yet before failing the
+	/// payment, and will return an error otherwise.
 	///
 	/// [`PaymentClaimable`]: crate::Event::PaymentClaimable
 	pub fn fail_for_id(&self, payment_id: PaymentId) -> Result<(), Error> {
@@ -467,25 +467,32 @@ impl Bolt11Payment {
 			..PaymentDetailsUpdate::new(payment_id)
 		};
 
-		match self.runtime.block_on(self.payment_store.update(update)) {
-			Ok(DataStoreUpdateResult::Updated) | Ok(DataStoreUpdateResult::Unchanged) => (),
-			Ok(DataStoreUpdateResult::NotFound) => {
-				log_error!(
-					self.logger,
-					"Failed to manually fail unknown payment with ID {}",
-					payment_id,
-				);
-				return Err(Error::InvalidPaymentId);
-			},
-			Err(e) => {
+		let mut can_fail = false;
+		self.runtime
+			.block_on(self.payment_store.mutate(&payment_id, |current| {
+				let mut updated = current?.clone();
+				// Failed payments may become claimable again if the payer retries.
+				can_fail = updated.direction == PaymentDirection::Inbound
+					&& updated.status != PaymentStatus::Succeeded;
+				(can_fail && updated.update(update)).then_some(updated)
+			}))
+			.map_err(|e| {
 				log_error!(
 					self.logger,
 					"Failed to manually fail payment with hash {}: {}",
 					payment_hash,
 					e
 				);
-				return Err(e);
-			},
+				e
+			})?;
+
+		if !can_fail {
+			log_error!(
+				self.logger,
+				"Failed to manually fail payment with ID {} as it is unknown, outbound, or already succeeded",
+				payment_id
+			);
+			return Err(Error::InvalidPaymentId);
 		}
 
 		self.channel_manager.fail_htlc_backwards(&payment_hash);
