@@ -7018,7 +7018,7 @@ async fn simple_bolt12_send_receive() {
 	let overpaid_amount = expected_amount_msat - offer_amount_msat;
 	let expected_quantity = Some(1);
 	let expected_payer_note = Some("Test".to_string());
-	let refund = node_b
+	let refund_result = node_b
 		.bolt12_payment()
 		.initiate_refund(
 			overpaid_amount,
@@ -7028,24 +7028,18 @@ async fn simple_bolt12_send_receive() {
 			None,
 		)
 		.unwrap();
-	let _invoice = node_a.bolt12_payment().request_refund_payment(&refund).unwrap();
+	let refund_payment_id = refund_result.payment_id;
+	let pending_refund = node_b.payment(&refund_payment_id).unwrap().expect("refund exists");
+	assert_eq!(pending_refund.status, PaymentStatus::Pending);
+	assert!(matches!(pending_refund.kind, PaymentKind::Bolt12Refund { .. }));
+	let _invoice = node_a.bolt12_payment().request_refund_payment(&refund_result.refund).unwrap();
 	let node_a_payment_id = expect_payment_received_event!(node_a, overpaid_amount);
 
-	let node_b_payment_id = node_b
-		.list_payments_matching(|p| {
-			matches!(p.kind, PaymentKind::Bolt12Refund { .. })
-				&& p.amount_msat == Some(overpaid_amount)
-		})
-		.first()
-		.unwrap()
-		.id;
-	expect_payment_successful_event!(node_b, node_b_payment_id, None);
+	expect_payment_successful_event!(node_b, refund_payment_id, None);
 
-	let node_b_payments = node_b.list_payments_matching(|p| {
-		matches!(p.kind, PaymentKind::Bolt12Refund { .. }) && p.id == node_b_payment_id
-	});
-	assert_eq!(node_b_payments.len(), 1);
-	match node_b_payments.first().unwrap().kind {
+	let refund_payment = node_b.payment(&refund_payment_id).unwrap().expect("refund exists");
+	assert_eq!(refund_payment.status, PaymentStatus::Succeeded);
+	match refund_payment.kind {
 		PaymentKind::Bolt12Refund {
 			hash,
 			preimage,
@@ -7064,7 +7058,7 @@ async fn simple_bolt12_send_receive() {
 			panic!("Unexpected payment kind");
 		},
 	}
-	assert_eq!(node_b_payments.first().unwrap().amount_msat, Some(overpaid_amount));
+	assert_eq!(refund_payment.amount_msat, Some(overpaid_amount));
 
 	let node_a_payments = node_a.list_payments_matching(|p| {
 		matches!(p.kind, PaymentKind::Bolt12Refund { .. }) && p.id == node_a_payment_id
