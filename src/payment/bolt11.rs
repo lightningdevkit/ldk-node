@@ -431,8 +431,8 @@ impl Bolt11Payment {
 	/// failed back, e.g., if the correct preimage can't be retrieved in time before the claim
 	/// deadline has been reached.
 	///
-	/// Will check that the payment is known before failing the payment, and will return an error
-	/// otherwise.
+	/// Will check that the payment is known, inbound, and hasn't succeeded yet before failing the
+	/// payment, and will return an error otherwise.
 	///
 	/// [`PaymentClaimable`]: crate::Event::PaymentClaimable
 	pub fn fail_for_id(&self, payment_id: PaymentId) -> Result<(), Error> {
@@ -467,13 +467,27 @@ impl Bolt11Payment {
 			..PaymentDetailsUpdate::new(payment_id)
 		};
 
-		match self.runtime.block_on(self.payment_store.update(update)) {
+		// Failed payments may become claimable again if the payer retries.
+		let can_fail = |payment: &PaymentDetails| {
+			payment.direction == PaymentDirection::Inbound
+				&& payment.status != PaymentStatus::Succeeded
+		};
+
+		match self.runtime.block_on(self.payment_store.update_if(update, can_fail)) {
 			Ok(DataStoreUpdateResult::Updated) | Ok(DataStoreUpdateResult::Unchanged) => (),
 			Ok(DataStoreUpdateResult::NotFound) => {
 				log_error!(
 					self.logger,
 					"Failed to manually fail unknown payment with ID {}",
 					payment_id,
+				);
+				return Err(Error::InvalidPaymentId);
+			},
+			Ok(DataStoreUpdateResult::PredicateFailed) => {
+				log_error!(
+					self.logger,
+					"Failed to manually fail payment with ID {} as it is outbound or already succeeded",
+					payment_id
 				);
 				return Err(Error::InvalidPaymentId);
 			},

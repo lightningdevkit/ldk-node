@@ -1810,6 +1810,9 @@ where
 							return Err(ReplayEvent());
 						}
 					},
+					Ok(DataStoreUpdateResult::PredicateFailed) => {
+						debug_assert!(false, "`update` doesn't check a predicate");
+					},
 					Err(e) => {
 						log_error!(
 							self.logger,
