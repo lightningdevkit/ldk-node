@@ -264,6 +264,7 @@ impl Default for ForwardedPaymentTrackingMode {
 /// | `network`                              | Bitcoin                              |
 /// | `listening_addresses`                  | None                                 |
 /// | `disable_lightning_connections`        | false                                |
+/// | `accept_inbound_channels`              | true                                 |
 /// | `announcement_addresses`               | None                                 |
 /// | `node_alias`                           | None                                 |
 /// | `trusted_peers_0conf`                  | []                                   |
@@ -304,6 +305,10 @@ pub struct Config {
 	///
 	/// [`BuildError::InvalidListeningAddresses`]: crate::BuildError::InvalidListeningAddresses
 	pub disable_lightning_connections: bool,
+	/// Whether to allow peers to open channels to us, including on connections we initiated.
+	/// Setting this to `false` also rejects channels opened by liquidity providers. It does
+	/// not affect existing channels or our ability to open channels.
+	pub accept_inbound_channels: bool,
 	/// The addresses which the node will announce to the gossip network that it accepts connections on.
 	///
 	/// **Note**: If unset, the [`listening_addresses`] will be used as the list of addresses to announce.
@@ -391,6 +396,7 @@ impl Default for Config {
 			network: DEFAULT_NETWORK,
 			listening_addresses: None,
 			disable_lightning_connections: false,
+			accept_inbound_channels: true,
 			announcement_addresses: None,
 			trusted_peers_0conf: Vec::new(),
 			probing_liquidity_limit_multiplier: DEFAULT_PROBING_LIQUIDITY_LIMIT_MULTIPLIER,
@@ -602,6 +608,7 @@ pub(crate) fn default_user_config(config: &Config) -> UserConfig {
 	// some of the values set here, e.g. the ChannelHandshakeConfig, meaning these default values
 	// will mostly be relevant for inbound channels.
 	let mut user_config = UserConfig::default();
+	user_config.accept_inbound_channels = config.accept_inbound_channels;
 	user_config.channel_handshake_limits.force_announced_channel_preference = false;
 	user_config.channel_handshake_config.negotiate_scid_privacy = true;
 	user_config.channel_handshake_config.negotiate_anchor_zero_fee_commitments =
