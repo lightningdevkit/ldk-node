@@ -66,6 +66,16 @@ type PayerProof = LdkPayerProof;
 #[cfg(feature = "uniffi")]
 type PayerProof = Arc<crate::ffi::PayerProof>;
 
+/// The result of initiating a BOLT 12 refund.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct Bolt12RefundResult {
+	/// The issuer's ID for tracking the outbound refund payment.
+	pub payment_id: PaymentId,
+	/// The refund to give to the recipient so they can request payment.
+	pub refund: Refund,
+}
+
 /// Options controlling which optional fields are disclosed in a [BOLT 12] payer proof.
 ///
 /// A payer proof always commits to the payer id, the payment hash, and the issuer signing
@@ -643,16 +653,17 @@ impl Bolt12Payment {
 		Ok(maybe_wrap(invoice))
 	}
 
-	/// Returns a [`Refund`] object that can be used to offer a refund payment of the amount given.
+	/// Creates a refund for the recipient and returns it with the issuer's payment ID.
+	/// The ID can be used with [`Node::payment`] as soon as this call succeeds.
 	///
 	/// If `route_parameters` are provided they will override the default as well as the
 	/// node-wide parameters configured via [`Config::route_parameters`] on a per-field basis.
 	///
-	/// [`Refund`]: lightning::offers::refund::Refund
+	/// [`Node::payment`]: crate::Node::payment
 	pub fn initiate_refund(
 		&self, amount_msat: u64, expiry_secs: u32, quantity: Option<u64>,
 		payer_note: Option<String>, route_parameters: Option<RouteParametersConfig>,
-	) -> Result<Refund, Error> {
+	) -> Result<Bolt12RefundResult, Error> {
 		if !*self.is_running.read().expect("lock") {
 			return Err(Error::NotRunning);
 		}
@@ -713,7 +724,7 @@ impl Bolt12Payment {
 
 		self.runtime.block_on(self.payment_store.insert(payment))?;
 
-		Ok(maybe_wrap(refund))
+		Ok(Bolt12RefundResult { payment_id, refund: maybe_wrap(refund) })
 	}
 
 	/// Retrieve an [`Offer`] for receiving async payments as an often-offline recipient.

@@ -23,7 +23,7 @@ mod unified;
 
 pub use bolt11::Bolt11Payment;
 pub(crate) use bolt12::NodeOffersMessageHandler;
-pub use bolt12::{Bolt12Payment, PayerProofOptions};
+pub use bolt12::{Bolt12Payment, Bolt12RefundResult, PayerProofOptions};
 pub use forwarding::{
 	ChannelForwardingStats, ChannelForwardingStatsPage, ChannelPairForwardingStats,
 	ChannelPairForwardingStatsId, ChannelPairForwardingStatsPage, ForwardedPaymentDetails,
@@ -32,7 +32,7 @@ pub use forwarding::{
 #[cfg(feature = "unified-payments")]
 pub(crate) use hrn::HRNResolver;
 pub(crate) use metadata::PaymentMetadata;
-pub use onchain::OnchainPayment;
+pub use onchain::{OnchainPayment, OnchainPaymentResult};
 pub use spontaneous::SpontaneousPayment;
 pub use store::{
 	Channel, ConfirmationStatus, LSPS2Parameters, PageToken, PaymentDetails, PaymentDetailsPage,

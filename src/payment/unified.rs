@@ -438,11 +438,14 @@ impl UnifiedPayment {
 						return Err(Error::NotRunning);
 					}
 
-					let txid = self
+					let result = self
 						.onchain_payment
 						.send_to_address_inner(&address, amt_sats, None)
 						.await?;
-					return Ok(UnifiedPaymentResult::Onchain { txid });
+					return Ok(UnifiedPaymentResult::Onchain {
+						payment_id: result.payment_id,
+						txid: result.txid,
+					});
 				},
 				PaymentMethod::Bark(_) | PaymentMethod::Cashu(_) => {
 					log_debug!(self.logger, "Skipping unsupported payment method in URI.");
@@ -475,8 +478,7 @@ impl UnifiedPayment {
 
 /// Represents the result of a payment made using a [BIP 21] URI or a [BIP 353] Human-Readable Name.
 ///
-/// After a successful on-chain transaction, the transaction ID ([`Txid`]) is returned.
-/// For BOLT11 and BOLT12 payments, the corresponding [`PaymentId`] is returned.
+/// Each variant includes the [`PaymentId`]. On-chain payments also include the original [`Txid`].
 ///
 /// [BIP 21]: https://github.com/bitcoin/bips/blob/master/bip-0021.mediawiki
 /// [BIP 353]: https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki
@@ -487,7 +489,9 @@ impl UnifiedPayment {
 pub enum UnifiedPaymentResult {
 	/// An on-chain payment.
 	Onchain {
-		/// The transaction ID (txid) of the on-chain payment.
+		/// The stable ID used to look up the payment or bump its fee.
+		payment_id: PaymentId,
+		/// The ID of the original Bitcoin transaction.
 		txid: Txid,
 	},
 	/// A [BOLT 11] payment.
