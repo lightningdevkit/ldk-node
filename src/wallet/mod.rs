@@ -2423,7 +2423,8 @@ impl Wallet {
 
 	/// Returns the wallet's confirmed UTXOs as inputs for a funding contribution that spends them
 	/// in full, e.g. when splicing all on-chain funds into a channel. Like coin selection, this
-	/// excludes unconfirmed outputs and immature coinbase outputs.
+	/// excludes unconfirmed outputs, immature coinbase outputs, and outputs of transactions too
+	/// large to announce to the counterparty.
 	pub(crate) fn list_confirmed_funding_inputs(&self) -> Result<Vec<ConfirmedUtxo>, Error> {
 		let locked_wallet = self.inner.lock().expect("lock");
 
@@ -2462,6 +2463,16 @@ impl Wallet {
 			if prevtx.is_coinbase()
 				&& tip_height.saturating_sub(confirmation_height) + 1 < COINBASE_MATURITY
 			{
+				continue;
+			}
+
+			// LDK refuses the whole contribution if it can't announce one of its inputs.
+			if !fits_tx_add_input(&prevtx) {
+				log_info!(
+					self.logger,
+					"Skipping {} as a funding input: its transaction is too large to announce",
+					utxo.outpoint
+				);
 				continue;
 			}
 
@@ -13731,6 +13742,25 @@ mod tests {
 			selection.confirmed_utxos.iter().map(|utxo| utxo.outpoint()).collect();
 		assert_eq!(selected, vec![coin_outpoint]);
 		assert!(none_locked(&wallet, &[oversized_outpoint]));
+	}
+
+	#[tokio::test]
+	async fn confirmed_funding_inputs_skip_inputs_too_large_to_announce() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let mut oversized = wallet_paying_tx(&wallet, 1);
+		oversized.output.push(TxOut {
+			value: Amount::ZERO,
+			script_pubkey: ScriptBuf::from_bytes(vec![0x6a; 70_000]),
+		});
+		insert_confirmed_tx(&wallet, oversized, 1);
+		let coin = wallet_paying_tx(&wallet, 2);
+		let coin_outpoint = OutPoint::new(coin.compute_txid(), 0);
+		insert_confirmed_tx(&wallet, coin, 2);
+
+		let inputs = wallet.list_confirmed_funding_inputs().unwrap();
+		let outpoints: Vec<OutPoint> = inputs.iter().map(|input| input.outpoint()).collect();
+		assert_eq!(outpoints, vec![coin_outpoint]);
 	}
 
 	/// See `a_funding_transaction_that_fails_to_persist_holds_no_locks`.
