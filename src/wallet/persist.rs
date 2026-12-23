@@ -46,13 +46,20 @@ impl_writeable_tlv_based!(AddressPoolRecord, {
 pub(crate) struct KVStoreWalletPersister {
 	latest_change_set: Option<ChangeSet>,
 	pending_change_set: ChangeSet,
+	staged_change_set: ChangeSet,
 	kv_store: Arc<DynStore>,
 	logger: Arc<Logger>,
 }
 
 impl KVStoreWalletPersister {
 	pub(crate) fn new(kv_store: Arc<DynStore>, logger: Arc<Logger>) -> Self {
-		Self { latest_change_set: None, pending_change_set: ChangeSet::default(), kv_store, logger }
+		Self {
+			latest_change_set: None,
+			pending_change_set: ChangeSet::default(),
+			staged_change_set: ChangeSet::default(),
+			kv_store,
+			logger,
+		}
 	}
 
 	async fn initialize_inner(&mut self) -> Result<ChangeSet, std::io::Error> {
@@ -215,22 +222,31 @@ impl KVStoreWalletPersister {
 	pub(super) async fn persist_changeset(
 		&mut self, change_set: ChangeSet,
 	) -> Result<(), std::io::Error> {
-		self.stage(change_set);
-		self.persist_staged().await
+		self.pending_change_set.merge(change_set);
+		self.persist_pending().await
 	}
 
-	/// Merges the given change set into the pending one without persisting it, to be flushed by
-	/// [`Self::persist_staged`] or any later persist call.
+	/// Merges the given change set into the staged one without persisting it, to be flushed by
+	/// [`Self::persist_staged`] only. Other persist calls leave it out, so a caller can make
+	/// persisting its changes depend on a write of its own succeeding first.
 	///
 	/// Staging is synchronous, letting callers that run as abortable tasks hand a change set
-	/// over without an intervening await point: once staged, an abort leaves it pending for the
-	/// next persist rather than dropping it.
+	/// over without an intervening await point: once staged, an abort leaves it staged for the
+	/// next [`Self::persist_staged`] rather than dropping it.
 	pub(super) fn stage(&mut self, change_set: ChangeSet) {
-		self.pending_change_set.merge(change_set);
+		self.staged_change_set.merge(change_set);
+	}
+
+	/// Makes the staged change set eligible for persistence and persists all pending changes,
+	/// retaining them for retry on failure.
+	pub(super) async fn persist_staged(&mut self) -> Result<(), std::io::Error> {
+		let staged_change_set = std::mem::take(&mut self.staged_change_set);
+		self.pending_change_set.merge(staged_change_set);
+		self.persist_pending().await
 	}
 
 	/// Persists the pending change set, retaining it for retry on failure.
-	pub(super) async fn persist_staged(&mut self) -> Result<(), std::io::Error> {
+	async fn persist_pending(&mut self) -> Result<(), std::io::Error> {
 		Self::persist_inner(
 			&mut self.latest_change_set,
 			&self.kv_store,
@@ -318,6 +334,7 @@ impl AsyncWalletPersister for KVStoreWalletPersister {
 #[cfg(test)]
 mod tests {
 	use std::future::Future;
+	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::Arc;
 	use std::time::Duration;
 
@@ -339,6 +356,7 @@ mod tests {
 	struct GatedStore {
 		inner: Arc<InMemoryStore>,
 		write_gate: Arc<tokio::sync::RwLock<()>>,
+		fail_writes: Arc<AtomicBool>,
 	}
 
 	impl KVStore for GatedStore {
@@ -353,10 +371,14 @@ mod tests {
 		) -> impl Future<Output = Result<(), io::Error>> + 'static + Send {
 			let inner = Arc::clone(&self.inner);
 			let write_gate = Arc::clone(&self.write_gate);
+			let fail_writes = Arc::clone(&self.fail_writes);
 			let primary_namespace = primary_namespace.to_string();
 			let secondary_namespace = secondary_namespace.to_string();
 			let key = key.to_string();
 			async move {
+				if fail_writes.load(Ordering::Acquire) {
+					return Err(io::Error::new(io::ErrorKind::Other, "injected write failure"));
+				}
 				let _guard = write_gate.read().await;
 				KVStore::write(&*inner, &primary_namespace, &secondary_namespace, &key, buf).await
 			}
@@ -395,6 +417,7 @@ mod tests {
 		let gated_store = GatedStore {
 			inner: Arc::new(InMemoryStore::new()),
 			write_gate: Arc::new(tokio::sync::RwLock::new(())),
+			fail_writes: Arc::new(AtomicBool::new(false)),
 		};
 		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated_store.clone()));
 		let logger = Arc::new(Logger::new_log_facade());
@@ -470,5 +493,46 @@ mod tests {
 		let mut reloaded_persister = KVStoreWalletPersister::new(store, logger);
 		let reloaded = AsyncWalletPersister::initialize(&mut reloaded_persister).await.unwrap();
 		assert_eq!(reloaded.locked_outpoints.outpoints.get(&outpoint), None);
+	}
+
+	#[tokio::test]
+	async fn failed_pool_record_prevents_unrelated_flush_of_reveals() {
+		let gated_store = GatedStore {
+			inner: Arc::new(InMemoryStore::new()),
+			write_gate: Arc::new(tokio::sync::RwLock::new(())),
+			fail_writes: Arc::new(AtomicBool::new(false)),
+		};
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(gated_store.clone()));
+		let logger = Arc::new(Logger::new_log_facade());
+		let mut persister = KVStoreWalletPersister::new(Arc::clone(&store), Arc::clone(&logger));
+		AsyncWalletPersister::initialize(&mut persister).await.unwrap();
+
+		let mut wallet = BdkWallet::create(EXTERNAL_DESCRIPTOR, INTERNAL_DESCRIPTOR)
+			.network(Network::Regtest)
+			.create_wallet_no_persist()
+			.unwrap();
+		persister.persist_changeset(wallet.take_staged().unwrap()).await.unwrap();
+		let baseline = persister.latest_change_set.clone().unwrap();
+
+		let _ = wallet.reveal_next_address(bdk_wallet::KeychainKind::External);
+		persister.stage(wallet.take_staged().unwrap());
+
+		gated_store.fail_writes.store(true, Ordering::Release);
+		assert!(
+			persister.persist_address_pool(vec![0]).await.is_err(),
+			"the pool-record write must fail for the regression setup"
+		);
+		gated_store.fail_writes.store(false, Ordering::Release);
+
+		// A sync or transaction operation can persist while a refill retry is pending. It must
+		// not make the reveal durable until the corresponding pool record is covered.
+		persister.persist_changeset(ChangeSet::default()).await.unwrap();
+
+		let mut reloaded_persister = KVStoreWalletPersister::new(store, logger);
+		let reloaded = AsyncWalletPersister::initialize(&mut reloaded_persister).await.unwrap();
+		assert_eq!(
+			reloaded.indexer, baseline.indexer,
+			"an unrelated persist made an address reveal durable without pool-record coverage"
+		);
 	}
 }
