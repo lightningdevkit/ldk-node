@@ -938,22 +938,33 @@ impl Node {
 
 		if !self.config.disable_lightning_connections {
 			// Retry protocol discovery for any LSPs that failed the startup batch, backing off up to a
-			// cap and then retrying at that cap until every configured LSP has been discovered.
+			// cap and then retrying at that cap until every configured LSP has been discovered. If an
+			// undiscovered LSP connects in the meantime, query it right away.
 			let mut stop_retry = self.stop_sender.subscribe();
 			let retry_ls = Arc::clone(&self.liquidity_source);
 			let retry_logger = Arc::clone(&self.logger);
 			let retry_cm = Arc::clone(&self.connection_manager);
+			let retry_pm = Arc::clone(&self.peer_manager);
 			self.runtime.spawn_cancellable_background_task(async move {
 				let mut backoff = LIQUIDITY_DISCOVERY_RETRY_INITIAL_DELAY;
+				let mut next_retry = tokio::time::Instant::now() + backoff;
 				loop {
-					tokio::select! {
+					let is_scheduled_retry = tokio::select! {
 							_ = stop_retry.changed() => return,
-							_ = tokio::time::sleep(backoff) => {},
-					}
+							_ = tokio::time::sleep_until(next_retry) => true,
+							_ = retry_ls.undiscovered_lsp_connected() => false,
+					};
 
-					let undiscovered_lsps = retry_ls.get_undiscovered_lsps();
+					let mut undiscovered_lsps = retry_ls.get_undiscovered_lsps();
 					if undiscovered_lsps.is_empty() {
 						break;
+					}
+					if !is_scheduled_retry {
+						// Only query LSPs that are already connected and leave the schedule alone. Our own
+						// connection attempts wake us, too, so dialing here would let an LSP that keeps
+						// dropping the connection bypass the backoff.
+						undiscovered_lsps
+							.retain(|(node_id, _)| retry_pm.peer_by_node_id(node_id).is_some());
 					}
 
 					let mut discovery_set = tokio::task::JoinSet::new();
@@ -966,7 +977,10 @@ impl Node {
 						});
 					}
 					discovery_set.join_all().await;
-					backoff = (backoff * 2).min(LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY);
+					if is_scheduled_retry {
+						backoff = (backoff * 2).min(LIQUIDITY_DISCOVERY_RETRY_MAX_DELAY);
+						next_retry = tokio::time::Instant::now() + backoff;
+					}
 				}
 			});
 		}

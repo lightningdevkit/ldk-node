@@ -27,7 +27,7 @@ use lightning_liquidity::lsps2::client::LSPS2ClientConfig as LdkLSPS2ClientConfi
 use lightning_liquidity::lsps2::service::LSPS2ServiceConfig as LdkLSPS2ServiceConfig;
 use lightning_liquidity::{LiquidityClientConfig, LiquidityServiceConfig};
 pub use service::lsps2::LSPS2ServiceConfig;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use crate::builder::BuildError;
 use crate::connection::ConnectionManager;
@@ -445,6 +445,7 @@ where
 			}),
 			pending_lsps0_discovery: Mutex::new(HashMap::new()),
 			discovery_done_tx,
+			undiscovered_lsp_connected: Notify::new(),
 			liquidity_manager,
 			logger: self.logger,
 		})
@@ -461,6 +462,7 @@ where
 	lsps2_service: Arc<LSPS2ServiceLiquiditySource<L>>,
 	pending_lsps0_discovery: Mutex<HashMap<PublicKey, PendingRequest<Vec<u16>>>>,
 	discovery_done_tx: tokio::sync::watch::Sender<bool>,
+	undiscovered_lsp_connected: Notify,
 	liquidity_manager: Arc<LiquidityManager>,
 	logger: L,
 }
@@ -603,6 +605,25 @@ where
 			.filter(|n| n.supported_protocols.is_none())
 			.map(|n| (n.node_id, n.address.clone()))
 			.collect()
+	}
+
+	/// Wakes the discovery retry task if the peer is a configured LSP whose protocols we don't know
+	/// yet.
+	pub(crate) fn peer_connected(&self, node_id: &PublicKey) {
+		let is_undiscovered_lsp = self
+			.lsp_nodes
+			.read()
+			.expect("lock")
+			.iter()
+			.any(|n| n.node_id == *node_id && n.supported_protocols.is_none());
+		if is_undiscovered_lsp {
+			self.undiscovered_lsp_connected.notify_one();
+		}
+	}
+
+	/// Waits until an undiscovered LSP has connected since the last time this returned.
+	pub(crate) async fn undiscovered_lsp_connected(&self) {
+		self.undiscovered_lsp_connected.notified().await
 	}
 
 	pub(crate) fn get_lsp_trust_0conf(&self, node_id: &PublicKey) -> Option<bool> {
