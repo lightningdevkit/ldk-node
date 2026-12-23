@@ -9175,7 +9175,7 @@ async fn lsps2_service_fails_payment_if_client_is_disconnected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn lsps2_client_receives_jit_payment_before_discovering_lsp() {
+async fn lsps2_client_discovers_lsp_once_it_reconnects() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
 	let (service_node, client_node, payer_node, client_config) =
@@ -9210,28 +9210,39 @@ async fn lsps2_client_receives_jit_payment_before_discovering_lsp() {
 	client_node.start().unwrap();
 
 	// Protocol discovery is retried with a growing delay, first after 5 and then after another
-	// 10 seconds. Bring the service back right after the first retry failed, so that the payment
-	// below reaches the client before the second one.
-	tokio::time::sleep(Duration::from_secs(6)).await;
-	service_node.start().unwrap();
-	service_node.connect(client_node_id, client_addr, false).unwrap();
-	payer_node.connect(service_node_id, service_addr, false).unwrap();
-	wait_for_channel_ready_to_send(&payer_node, &service_node, jit_amount_msat).await;
-
-	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
-	expect_channel_pending_event!(client_node, service_node.node_id());
-
-	// Requesting another JIT channel only fails this way while the client doesn't know of any LSP
-	// supporting LSPS2, i.e., the channel above was accepted before discovery succeeded.
+	// 10 and another 20 seconds. Bring the service back right after the second retry failed, so that
+	// the third one is still far away.
+	tokio::time::sleep(Duration::from_secs(16)).await;
 	assert_eq!(
 		client_node.bolt11_payment().receive_via_jit_channel(
 			jit_amount_msat,
-			&invoice_description.into(),
+			&invoice_description.clone().into(),
 			1024
 		),
 		Err(NodeError::LiquiditySourceUnavailable)
 	);
+	service_node.start().unwrap();
+	service_node.connect(client_node_id, client_addr, false).unwrap();
 
+	// The connection makes the client discover the service without waiting for the next retry.
+	tokio::time::timeout(Duration::from_secs(10), async {
+		while let Err(e) = client_node.bolt11_payment().receive_via_jit_channel(
+			jit_amount_msat,
+			&invoice_description.clone().into(),
+			1024,
+		) {
+			assert_eq!(e, NodeError::LiquiditySourceUnavailable);
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	})
+	.await
+	.expect("the client should discover the service once it reconnects");
+
+	// The invoice issued before the restart can still be paid.
+	payer_node.connect(service_node_id, service_addr, false).unwrap();
+	wait_for_channel_ready_to_send(&payer_node, &service_node, jit_amount_msat).await;
+	let payer_payment_id = payer_node.bolt11_payment().send(&jit_invoice, None).unwrap();
+	expect_channel_pending_event!(client_node, service_node.node_id());
 	expect_channel_pending_event!(service_node, client_node.node_id());
 	expect_channel_ready_event!(service_node, client_node.node_id());
 	expect_event!(service_node, PaymentForwarded);
