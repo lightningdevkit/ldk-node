@@ -890,9 +890,33 @@ async fn determine_and_write_schema_version(
 			Error::new(ErrorKind::Other, msg)
 		})?;
 
-		let wallet_data_present = !response.key_versions.is_empty();
-		if wallet_data_present {
+		if let Some(wallet_key) = response.key_versions.first().map(|kv| kv.key.clone()) {
 			// If the wallet data is present, it means we're not running for the first time.
+			//
+			// The key listing isn't authenticated, so we only trust it if the listed entry was
+			// indeed written by us, i.e., decrypts with the empty `aad` used by V0. Otherwise we
+			// abort rather than assuming V1, as that would hide the data of a damaged V0 store.
+			let request = GetObjectRequest { store_id: store_id.clone(), key: wallet_key };
+			let resp = client.get_object(&request).await.map_err(|e| {
+				let msg = format!("Failed to verify schema version: {}", e);
+				Error::new(ErrorKind::Other, msg)
+			})?;
+
+			let value = resp.value.ok_or_else(|| {
+				let msg = "Failed to verify schema version: VSS response did not contain a value";
+				Error::new(ErrorKind::Other, msg)
+			})?;
+			let storable = Storable::decode(&value.value[..]).map_err(|e| {
+				let msg = format!("Failed to verify schema version: {}", e);
+				Error::new(ErrorKind::Other, msg)
+			})?;
+
+			let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
+			storable_builder.deconstruct(storable, &data_encryption_key, &[]).map_err(|e| {
+				let msg = format!("Failed to verify schema version: {}", e);
+				Error::new(ErrorKind::Other, msg)
+			})?;
+
 			Ok(VssSchemaVersion::V0)
 		} else {
 			// We're running for the first time, write the schema version to save unnecessary IOps
@@ -1130,7 +1154,7 @@ mod nonce_tests {
 
 	use super::*;
 
-	fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
+	pub(super) fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
 		let mut request = Vec::new();
 		let header_end = loop {
 			let mut buffer = [0; 1024];
@@ -1160,7 +1184,7 @@ mod nonce_tests {
 		(path, request[header_end..header_end + content_length].to_vec())
 	}
 
-	fn write_response(stream: &mut TcpStream, status: &str, body: Vec<u8>) {
+	pub(super) fn write_response(stream: &mut TcpStream, status: &str, body: Vec<u8>) {
 		let headers = format!(
 			"HTTP/1.1 {status}\r\ncontent-length: {}\r\nvss-protocol-version: 0\r\nconnection: close\r\n\r\n",
 			body.len()
@@ -1227,6 +1251,114 @@ mod nonce_tests {
 			nonce(&put_requests[1]),
 			"schema setup and the first store write reused an encryption nonce"
 		);
+	}
+}
+
+#[cfg(test)]
+mod schema_version_tests {
+	use std::net::TcpListener;
+
+	use vss_client::types::{
+		ErrorCode, ErrorResponse, GetObjectResponse, ListKeyVersionsResponse, PutObjectResponse,
+	};
+
+	use super::nonce_tests::{read_request, write_response};
+	use super::*;
+
+	const VSS_SEED: [u8; 32] = [42; 32];
+	const V0_WALLET_KEY: &str = "bdk_wallet##descriptor";
+
+	// Serves a store that lacks the schema version key and lists a single V0-style wallet key,
+	// for which it returns `wallet_value`, if any.
+	fn serve_v0_wallet_entry(listener: TcpListener, wallet_value: Option<Vec<u8>>) {
+		loop {
+			let (mut stream, _) = listener.accept().unwrap();
+			let (path, body) = read_request(&mut stream);
+			match path.as_str() {
+				"/getObject" => {
+					let request = GetObjectRequest::decode(&body[..]).unwrap();
+					match wallet_value.clone().filter(|_| request.key == V0_WALLET_KEY) {
+						Some(value) => {
+							let response = GetObjectResponse {
+								value: Some(KeyValue { key: request.key, version: 0, value }),
+							};
+							write_response(&mut stream, "200 OK", response.encode_to_vec());
+						},
+						None => {
+							let response = ErrorResponse {
+								error_code: ErrorCode::NoSuchKeyException.into(),
+								message: "missing".to_string(),
+							};
+							write_response(&mut stream, "404 Not Found", response.encode_to_vec());
+						},
+					}
+				},
+				"/listKeyVersions" => {
+					let response = ListKeyVersionsResponse {
+						key_versions: vec![KeyValue {
+							key: V0_WALLET_KEY.to_string(),
+							version: 0,
+							value: Vec::new(),
+						}],
+						..Default::default()
+					};
+					write_response(&mut stream, "200 OK", response.encode_to_vec());
+				},
+				"/putObjects" => write_response(
+					&mut stream,
+					"200 OK",
+					PutObjectResponse::default().encode_to_vec(),
+				),
+				_ => panic!("unexpected VSS endpoint: {path}"),
+			}
+		}
+	}
+
+	fn build_store(wallet_value: Option<Vec<u8>>) -> io::Result<VssStore> {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let base_url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || serve_v0_wallet_entry(listener, wallet_value));
+
+		VssStore::new(
+			base_url,
+			"store".to_string(),
+			VSS_SEED,
+			Arc::new(FixedHeaders::new(HashMap::new())),
+		)
+	}
+
+	fn encrypted_value(data_encryption_key: &[u8; 32], aad: &[u8]) -> Vec<u8> {
+		let entropy_source = RandomBytes::new([1; 32]);
+		StorableBuilder::new(VssEntropySource(&entropy_source))
+			.build(vec![42], 0, data_encryption_key, aad)
+			.encode_to_vec()
+	}
+
+	#[tokio::test]
+	async fn authentic_v0_wallet_data_selects_v0() {
+		let (data_encryption_key, _) = derive_data_encryption_and_obfuscation_keys(&VSS_SEED);
+		let store = build_store(Some(encrypted_value(&data_encryption_key, &[]))).unwrap();
+		assert_eq!(store.inner.schema_version, VssSchemaVersion::V0);
+	}
+
+	#[tokio::test]
+	async fn unauthenticated_v0_wallet_data_fails_setup() {
+		let (data_encryption_key, _) = derive_data_encryption_and_obfuscation_keys(&VSS_SEED);
+		let cases = [
+			("value encrypted under a foreign key", Some(encrypted_value(&[43; 32], &[]))),
+			(
+				"value encrypted with a non-empty aad",
+				Some(encrypted_value(&data_encryption_key, V0_WALLET_KEY.as_bytes())),
+			),
+			("garbage value", Some(vec![0xff; 64])),
+			("listed key without a value", None),
+		];
+		for (description, wallet_value) in cases {
+			assert!(
+				build_store(wallet_value).is_err(),
+				"store setup accepted a listed wallet key with a {description}"
+			);
+		}
 	}
 }
 
