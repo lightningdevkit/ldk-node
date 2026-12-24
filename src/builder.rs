@@ -936,7 +936,18 @@ impl NodeBuilder {
 		self.build_with_store_and_logger(node_entropy, vss_store, logger)
 	}
 
-	/// Builds a [`Node`] instance according to the options previously configured.
+	/// Builds a [`Node`] instance using the given store and the options previously configured.
+	///
+	/// Unless explicitly configured otherwise, this method also initializes filesystem logging,
+	/// independently of the supplied store. Logs are written to
+	/// [`DEFAULT_LOG_FILENAME`](crate::config::DEFAULT_LOG_FILENAME) in
+	/// [`Config::storage_dir_path`], which defaults to
+	/// [`DEFAULT_STORAGE_DIR_PATH`](crate::config::DEFAULT_STORAGE_DIR_PATH).
+	/// If the log directory cannot be created or the log file cannot be opened, building fails
+	/// with [`BuildError::LoggerSetupFailed`]. This can occur on platforms such as Android where
+	/// the default path is unavailable.
+	///
+	/// See the [Logging](Builder#logging) section of [`Builder`] for logger configuration options.
 	pub fn build_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
 		&self, node_entropy: NodeEntropy, kv_store: S,
 	) -> Result<Node, BuildError> {
@@ -1523,7 +1534,18 @@ impl Builder {
 
 #[cfg(feature = "uniffi")]
 impl ArcedNodeBuilder {
-	/// Builds a [`Node`] instance according to the options previously configured.
+	/// Builds a [`Node`] instance using the given store and the options previously configured.
+	///
+	/// Unless explicitly configured otherwise, this method also initializes filesystem logging,
+	/// independently of the supplied store. Logs are written to
+	/// [`DEFAULT_LOG_FILENAME`](crate::config::DEFAULT_LOG_FILENAME) in
+	/// [`Config::storage_dir_path`], which defaults to
+	/// [`DEFAULT_STORAGE_DIR_PATH`](crate::config::DEFAULT_STORAGE_DIR_PATH).
+	/// If the log directory cannot be created or the log file cannot be opened, building fails
+	/// with [`BuildError::LoggerSetupFailed`]. This can occur on platforms such as Android where
+	/// the default path is unavailable.
+	///
+	/// See the [Logging](Builder#logging) section of [`Builder`] for logger configuration options.
 	// Note that the generics here don't actually work for Uniffi, but we don't currently expose
 	// this so its not needed.
 	pub fn build_with_store<S: PaginatedKVStore + Send + Sync + 'static>(
