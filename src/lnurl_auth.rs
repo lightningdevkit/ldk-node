@@ -93,7 +93,7 @@ impl LnurlAuth {
 			Error::InvalidLnurl
 		})?;
 
-		let domain = url.base_url();
+		let domain = url.base_url().to_ascii_lowercase();
 
 		// Only log the domain, the full URL carries the k1 challenge and potentially other
 		// credentials.
@@ -134,7 +134,7 @@ impl LnurlAuth {
 		})?;
 
 		// Derive domain-specific linking key
-		let linking_secret_key = self.derive_linking_key(&self.secp, domain)?;
+		let linking_secret_key = self.derive_linking_key(&self.secp, &domain)?;
 		let linking_public_key = linking_secret_key.public_key(&self.secp);
 
 		// Sign the challenge
@@ -145,8 +145,9 @@ impl LnurlAuth {
 
 		let signature = self.secp.sign_ecdsa(&message, &linking_secret_key);
 
-		// Submit authentication response
-		let auth_url = format!("{lnurl_auth_url}&sig={signature}&key={linking_public_key}");
+		// Submit authentication response, stripping any `#fragment` before appending query params.
+		let base_url = url.as_str().split('#').next().unwrap_or(url.as_str());
+		let auth_url = format!("{base_url}&sig={signature}&key={linking_public_key}");
 
 		log_debug!(self.logger, "Submitting LNURL-auth response");
 		let request = bitreq::get(&auth_url).with_max_redirects(0);
@@ -193,8 +194,9 @@ impl LnurlAuth {
 /// Takes the hashing key (private key at `m/138'/0`) and a domain name, and returns the 4
 /// `ChildNumber` path components derived from `HMAC-SHA256(hashing_key, domain)`.
 fn linking_key_path(hashing_key: &[u8; 32], domain_name: &str) -> Vec<ChildNumber> {
+	let normalized_domain = domain_name.to_ascii_lowercase();
 	let mut engine = HmacEngine::<sha256::Hash>::new(&hashing_key[..]);
-	engine.input(domain_name.as_bytes());
+	engine.input(normalized_domain.as_bytes());
 	let result = Hmac::<sha256::Hash>::from_engine(engine).to_byte_array();
 	// unwrap safety: We take 4-byte chunks, so TryInto for [u8; 4] never fails.
 	result
@@ -316,5 +318,88 @@ mod tests {
 			format!("{signature}"),
 			"3045022100a75df468de452e618edb8030016eb0894204655c7d93ece1be007fcf36843522022048bc2f00a0a5a30601d274b49cfaf9ef4c76176e5401d0dfb195f5d6ab8ab4c4"
 		);
+	}
+
+	fn encode_lnurl(url: &str) -> String {
+		bech32::encode::<bech32::Bech32>(bech32::Hrp::parse_unchecked("lnurl"), url.as_bytes())
+			.unwrap()
+	}
+
+	async fn serve_single_ok_request(listener: &tokio::net::TcpListener) -> String {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		let (mut stream, _) = listener.accept().await.unwrap();
+		let mut buf = vec![0u8; 4096];
+		let n = stream.read(&mut buf).await.unwrap();
+		let req = String::from_utf8_lossy(&buf[..n]);
+		let request_line = req.lines().next().unwrap_or_default().to_string();
+
+		let body = r#"{"status":"OK"}"#;
+		let resp = format!(
+			"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+			body.len(),
+			body
+		);
+		stream.write_all(resp.as_bytes()).await.unwrap();
+		stream.shutdown().await.unwrap();
+		request_line
+	}
+
+	#[test]
+	fn test_hostname_case_normalization() {
+		let secp = Secp256k1::new();
+		let auth = build_auth([42u8; 32]);
+
+		let lower = auth.derive_linking_key(&secp, "example.com").unwrap();
+		let upper = auth.derive_linking_key(&secp, "EXAMPLE.COM").unwrap();
+		let mixed = auth.derive_linking_key(&secp, "Example.Com").unwrap();
+
+		assert_eq!(lower, upper);
+		assert_eq!(lower, mixed);
+	}
+
+	#[tokio::test]
+	async fn test_authenticate_uppercase_localhost_and_key_equivalence() {
+		let listener = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let k1 = "e2af6254a8df433264fa23f67eb8188635d15ce883e8fc020989d5f82ae6f11e";
+		let auth = build_auth([42u8; 32]);
+
+		let lower_lnurl = encode_lnurl(&format!("http://localhost:{port}/auth?tag=login&k1={k1}"));
+		let upper_lnurl = encode_lnurl(&format!("http://LOCALHOST:{port}/auth?tag=login&k1={k1}"));
+
+		let server = tokio::spawn(async move {
+			let req1 = serve_single_ok_request(&listener).await;
+			let req2 = serve_single_ok_request(&listener).await;
+			(req1, req2)
+		});
+
+		auth.authenticate(&lower_lnurl).await.unwrap();
+		auth.authenticate(&upper_lnurl).await.unwrap();
+
+		let (req1, req2) = server.await.unwrap();
+		assert_eq!(req1, req2);
+		assert!(req1.contains("&sig="));
+		assert!(req1.contains("&key="));
+	}
+
+	#[tokio::test]
+	async fn test_authenticate_strips_fragment_before_appending_params() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let port = listener.local_addr().unwrap().port();
+		let k1 = "e2af6254a8df433264fa23f67eb8188635d15ce883e8fc020989d5f82ae6f11e";
+		let auth = build_auth([42u8; 32]);
+
+		let lnurl =
+			encode_lnurl(&format!("http://127.0.0.1:{port}/login?tag=login&k1={k1}#section"));
+
+		let server = tokio::spawn(async move { serve_single_ok_request(&listener).await });
+
+		auth.authenticate(&lnurl).await.unwrap();
+
+		let req_line = server.await.unwrap();
+		assert!(req_line.starts_with(&format!("GET /login?tag=login&k1={k1}&sig=")));
+		assert!(req_line.contains("&key="));
+		assert!(!req_line.contains("#section"));
 	}
 }
