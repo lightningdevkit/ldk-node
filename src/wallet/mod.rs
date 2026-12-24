@@ -1902,7 +1902,9 @@ impl Wallet {
 		let mut locked_persister = self.persister.lock().await;
 		let (tx, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
+			let untrusted = Self::untrusted_unconfirmed_outpoints(&locked_wallet);
 			let mut tx_builder = locked_wallet.build_tx();
+			tx_builder.unspendable(untrusted);
 			tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
 
 			let mut psbt = match tx_builder.finish() {
@@ -2292,6 +2294,20 @@ impl Wallet {
 		Ok((total, spendable))
 	}
 
+	/// Returns the unspent outputs that the trusted spendable balance leaves out for being
+	/// unconfirmed and not our own change, i.e., that whoever paid us could still double-spend.
+	fn untrusted_unconfirmed_outpoints(
+		wallet: &PersistedWallet<KVStoreWalletPersister>,
+	) -> Vec<OutPoint> {
+		wallet
+			.list_unspent()
+			.filter(|utxo| {
+				!utxo.chain_position.is_confirmed() && utxo.keychain != KeychainKind::Internal
+			})
+			.map(|utxo| utxo.outpoint)
+			.collect()
+	}
+
 	pub(crate) fn get_spendable_amount_sats(
 		&self, total_anchor_channels_reserve_sats: u64,
 	) -> Result<u64, Error> {
@@ -2326,7 +2342,9 @@ impl Wallet {
 			None
 		};
 
+		let untrusted = Self::untrusted_unconfirmed_outpoints(locked_wallet);
 		let mut tx_builder = locked_wallet.build_tx();
+		tx_builder.unspendable(untrusted);
 		tx_builder.drain_wallet().drain_to(drain_script).fee_rate(fee_rate);
 
 		if let Some(address_info) = anchor_address {
@@ -2501,10 +2519,13 @@ impl Wallet {
 		let (tx, seen_at, events, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 
+			let untrusted = Self::untrusted_unconfirmed_outpoints(&locked_wallet);
+
 			// Prepare the tx_builder. We properly check the reserve requirements (again) further down.
 			let tx_builder = match send_amount {
 				OnchainSendAmount::ExactRetainingReserve { amount_sats, .. } => {
 					let mut tx_builder = locked_wallet.build_tx();
+					tx_builder.unspendable(untrusted);
 					let amount = Amount::from_sat(amount_sats);
 					tx_builder.add_recipient(address.script_pubkey(), amount).fee_rate(fee_rate);
 					tx_builder
@@ -2530,6 +2551,7 @@ impl Wallet {
 						})?;
 
 					let mut tx_builder = locked_wallet.build_tx();
+					tx_builder.unspendable(untrusted);
 					tx_builder
 						.add_recipient(address.script_pubkey(), Amount::from_sat(max_amount))
 						.fee_absolute(estimated_tx_fee);
@@ -2538,6 +2560,7 @@ impl Wallet {
 				OnchainSendAmount::AllDrainingReserve
 				| OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: _ } => {
 					let mut tx_builder = locked_wallet.build_tx();
+					tx_builder.unspendable(untrusted);
 					tx_builder.drain_wallet().drain_to(address.script_pubkey()).fee_rate(fee_rate);
 					tx_builder
 				},
@@ -13761,5 +13784,209 @@ mod tests {
 		assert!(Wallet::select_confirmed_utxos(&wallet, Vec::new(), &[payment], fee_rate)
 			.await
 			.is_ok());
+	}
+
+	/// Lets the wallet see an unconfirmed payment of `value_sats` from a third party, and returns
+	/// the outpoint paying the wallet.
+	fn insert_untrusted_unconfirmed_deposit(
+		wallet: &Wallet, input_byte: u8, value_sats: u64,
+	) -> OutPoint {
+		let mut tx = wallet_paying_tx(wallet, input_byte);
+		tx.output[0].value = Amount::from_sat(value_sats);
+		let outpoint = OutPoint::new(tx.compute_txid(), 0);
+		insert_unconfirmed_tx(wallet, tx);
+		outpoint
+	}
+
+	/// Confirms a payment of 90,000 sat to the wallet, and returns the outpoint paying it.
+	fn insert_confirmed_deposit(wallet: &Wallet, input_byte: u8) -> OutPoint {
+		let tx = wallet_paying_tx(wallet, input_byte);
+		let outpoint = OutPoint::new(tx.compute_txid(), 0);
+		insert_confirmed_tx(wallet, tx, 1);
+		outpoint
+	}
+
+	fn test_send_address() -> bitcoin::Address {
+		bitcoin::Address::p2wpkh(
+			&bitcoin::CompressedPublicKey::from_slice(&[2; 33]).unwrap(),
+			Network::Regtest,
+		)
+	}
+
+	fn spent_outpoints_of(wallet: &Wallet, txid: Txid) -> Vec<OutPoint> {
+		let tx = wallet.inner.lock().unwrap().tx_graph().get_tx(txid).unwrap();
+		spent_outpoints(&tx)
+	}
+
+	#[tokio::test]
+	async fn max_funding_amount_ignores_untrusted_unconfirmed_outputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		insert_confirmed_deposit(&wallet, 1);
+		let fee_rate = FeeRate::from_sat_per_kwu(250);
+		let reserves_sats = [0, 25_000];
+		let max_before =
+			reserves_sats.map(|reserve| wallet.get_max_funding_amount(reserve, fee_rate).unwrap());
+
+		insert_untrusted_unconfirmed_deposit(&wallet, 2, 90_000);
+
+		assert_eq!(wallet.get_spendable_amount_sats(0).unwrap(), 90_000);
+		let max_after =
+			reserves_sats.map(|reserve| wallet.get_max_funding_amount(reserve, fee_rate).unwrap());
+		assert_eq!(
+			max_after, max_before,
+			"an untrusted unconfirmed output must not increase the max funding amount"
+		);
+	}
+
+	#[tokio::test]
+	async fn send_all_retaining_reserve_skips_untrusted_unconfirmed_outputs() {
+		for cur_anchor_reserve_sats in [0, 25_000] {
+			let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+			let wallet = new_test_wallet(store, false).await;
+			let confirmed = insert_confirmed_deposit(&wallet, 1);
+			insert_untrusted_unconfirmed_deposit(&wallet, 2, 90_000);
+
+			let amount = OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats };
+			let fee_rate = Some(FeeRate::from_sat_per_kwu(500));
+			let res = wallet.send_to_address(&test_send_address(), amount, fee_rate).await;
+			assert!(
+				res.is_ok(),
+				"sending all with a reserve of {cur_anchor_reserve_sats} sat must succeed \
+				next to an untrusted unconfirmed output: {res:?}"
+			);
+			assert_eq!(
+				spent_outpoints_of(&wallet, res.unwrap().txid),
+				vec![confirmed],
+				"sending all with a reserve of {cur_anchor_reserve_sats} sat must only spend \
+				the confirmed output"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn send_all_draining_reserve_skips_untrusted_unconfirmed_outputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let confirmed = insert_confirmed_deposit(&wallet, 1);
+		insert_untrusted_unconfirmed_deposit(&wallet, 2, 90_000);
+
+		let fee_rate = Some(FeeRate::from_sat_per_kwu(500));
+		let txid = wallet
+			.send_to_address(&test_send_address(), OnchainSendAmount::AllDrainingReserve, fee_rate)
+			.await
+			.unwrap()
+			.txid;
+		assert_eq!(
+			spent_outpoints_of(&wallet, txid),
+			vec![confirmed],
+			"draining the wallet must only spend the confirmed output"
+		);
+	}
+
+	#[tokio::test]
+	async fn send_exact_amount_skips_untrusted_unconfirmed_outputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let confirmed = insert_confirmed_deposit(&wallet, 1);
+		// The untrusted output alone covers the payment without leaving change, which makes it
+		// the selection BDK would prefer.
+		insert_untrusted_unconfirmed_deposit(&wallet, 2, 50_000);
+
+		let amount = OnchainSendAmount::ExactRetainingReserve {
+			amount_sats: 49_700,
+			cur_anchor_reserve_sats: 0,
+		};
+		let fee_rate = Some(FeeRate::from_sat_per_kwu(500));
+		let txid =
+			wallet.send_to_address(&test_send_address(), amount, fee_rate).await.unwrap().txid;
+		assert_eq!(
+			spent_outpoints_of(&wallet, txid),
+			vec![confirmed],
+			"an exact send must only spend the confirmed output"
+		);
+	}
+
+	#[tokio::test]
+	async fn funding_transaction_skips_untrusted_unconfirmed_outputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let confirmed = insert_confirmed_deposit(&wallet, 1);
+		// The untrusted output alone covers the funding without leaving change, which makes it
+		// the selection BDK would prefer.
+		insert_untrusted_unconfirmed_deposit(&wallet, 2, 50_000);
+
+		let funding_script = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7; 32]));
+		let tx = wallet
+			.create_funding_transaction(
+				funding_script,
+				Amount::from_sat(49_700),
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				Some(FeeRate::from_sat_per_kwu(500)),
+			)
+			.await
+			.unwrap();
+		assert_eq!(
+			spent_outpoints(&tx),
+			vec![confirmed],
+			"a funding transaction must only spend the confirmed output"
+		);
+	}
+
+	#[tokio::test]
+	async fn funding_transaction_fails_rather_than_spend_untrusted_unconfirmed_outputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		insert_confirmed_deposit(&wallet, 1);
+		insert_untrusted_unconfirmed_deposit(&wallet, 2, 90_000);
+
+		let res = test_funding_tx(&wallet, 100_000).await;
+		assert!(
+			res.is_err(),
+			"funding more than the trusted funds must fail, but spent {:?}",
+			res.as_ref().map(spent_outpoints)
+		);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+	}
+
+	#[tokio::test]
+	async fn unconfirmed_change_stays_spendable_next_to_untrusted_outputs() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		let change_script = wallet
+			.inner
+			.lock()
+			.unwrap()
+			.reveal_next_address(KeychainKind::Internal)
+			.address
+			.script_pubkey();
+		let mut change_tx = wallet_paying_tx(&wallet, 1);
+		change_tx.output[0].script_pubkey = change_script;
+		let change = OutPoint::new(change_tx.compute_txid(), 0);
+		insert_unconfirmed_tx(&wallet, change_tx);
+		let fee_rate = FeeRate::from_sat_per_kwu(500);
+		let max_before = wallet.get_max_funding_amount(0, fee_rate).unwrap();
+		assert!(max_before > 0);
+
+		insert_untrusted_unconfirmed_deposit(&wallet, 2, 90_000);
+
+		assert_eq!(wallet.get_spendable_amount_sats(0).unwrap(), 90_000);
+		assert_eq!(
+			wallet.get_max_funding_amount(0, fee_rate).unwrap(),
+			max_before,
+			"only the unconfirmed change must count towards the max funding amount"
+		);
+		let amount = OnchainSendAmount::AllRetainingReserve { cur_anchor_reserve_sats: 0 };
+		let txid = wallet
+			.send_to_address(&test_send_address(), amount, Some(fee_rate))
+			.await
+			.unwrap()
+			.txid;
+		assert_eq!(
+			spent_outpoints_of(&wallet, txid),
+			vec![change],
+			"unconfirmed change must stay spendable"
+		);
 	}
 }
