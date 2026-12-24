@@ -539,17 +539,20 @@ impl VssStoreInner {
 			}
 		})?;
 
-		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
-		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
-		let storable =
-			Storable::decode(&resp.value.expect("VSS response must contain a value").value[..])
-				.map_err(|e| {
-					let msg = format!(
-						"Failed to decode data read from key {}/{}/{}: {}",
-						primary_namespace, secondary_namespace, key, e
-					);
-					Error::new(ErrorKind::Other, msg)
-				})?;
+		let value = resp.value.ok_or_else(|| {
+			let msg = format!(
+				"Failed to read from key {}/{}/{}: VSS response did not contain a value",
+				primary_namespace, secondary_namespace, key
+			);
+			Error::new(ErrorKind::Other, msg)
+		})?;
+		let storable = Storable::decode(&value.value[..]).map_err(|e| {
+			let msg = format!(
+				"Failed to decode data read from key {}/{}/{}: {}",
+				primary_namespace, secondary_namespace, key, e
+			);
+			Error::new(ErrorKind::Other, msg)
+		})?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(&self.entropy_source));
 		let aad =
@@ -844,14 +847,14 @@ async fn determine_and_write_schema_version(
 	if let Some(resp) = resp {
 		// The schema version was present, so just decrypt the stored data.
 
-		// unwrap safety: resp.value must be always present for a non-erroneous VSS response, otherwise
-		// it is an API-violation which is converted to [`VssError::InternalServerError`] in [`VssClient`]
-		let storable =
-			Storable::decode(&resp.value.expect("VSS response must contain a value").value[..])
-				.map_err(|e| {
-					let msg = format!("Failed to decode schema version: {}", e);
-					Error::new(ErrorKind::Other, msg)
-				})?;
+		let value = resp.value.ok_or_else(|| {
+			let msg = "Failed to read schema version: VSS response did not contain a value";
+			Error::new(ErrorKind::Other, msg)
+		})?;
+		let storable = Storable::decode(&value.value[..]).map_err(|e| {
+			let msg = format!("Failed to decode schema version: {}", e);
+			Error::new(ErrorKind::Other, msg)
+		})?;
 
 		let storable_builder = StorableBuilder::new(VssEntropySource(entropy_source));
 		// Schema version was added starting with V1, so if set at all, we use the key as `aad`
