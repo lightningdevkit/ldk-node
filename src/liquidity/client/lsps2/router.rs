@@ -73,6 +73,19 @@ impl<R: Router, ES: EntropySource> LSPS2Router<R, ES> {
 	}
 }
 
+/// Returns `tlvs` without the LSPS2 fee limits that authorize an LSP to withhold an opening fee.
+fn without_lsps2_fee_limits(mut tlvs: ReceiveTlvs) -> ReceiveTlvs {
+	let payment_metadata = match &mut tlvs.payment_context {
+		PaymentContext::Bolt12Offer(context) => context.payment_metadata.as_mut(),
+		PaymentContext::AsyncBolt12Offer(context) => context.payment_metadata.as_mut(),
+		PaymentContext::Bolt12Refund(context) => context.payment_metadata.as_mut(),
+	};
+	if let Some(payment_metadata) = payment_metadata {
+		PaymentMetadata::strip_lsps2_parameters_from_bolt12_payment_metadata(payment_metadata);
+	}
+	tlvs
+}
+
 impl<R: Router, ES: EntropySource> Router for LSPS2Router<R, ES> {
 	fn find_route(
 		&self, payer: &PublicKey, route_params: &RouteParameters,
@@ -128,11 +141,14 @@ impl<R: Router, ES: EntropySource> Router for LSPS2Router<R, ES> {
 				})
 			}
 		});
+		// The payment context returned on claim is that of the path the payer used. Paths over
+		// existing channels must not carry the fee limits, as the LSP could otherwise withhold an
+		// opening fee without opening a channel.
 		let inner_paths = self.inner_router.create_blinded_payment_paths(
 			recipient,
 			local_node_receive_key,
 			first_hops,
-			tlvs.clone(),
+			without_lsps2_fee_limits(tlvs.clone()),
 			amount_msats,
 			secp_ctx,
 		);
@@ -220,22 +236,27 @@ impl<R: Router, ES: EntropySource> Router for LSPS2Router<R, ES> {
 mod tests {
 	use core::sync::atomic::{AtomicUsize, Ordering};
 	use std::collections::BTreeMap;
+	use std::sync::Mutex;
 
 	use bitcoin::secp256k1::SecretKey;
 	use bitcoin::Network;
-	use lightning::blinded_path::payment::{Bolt12OfferContext, PaymentConstraints};
+	use lightning::blinded_path::payment::{
+		AsyncBolt12OfferContext, Bolt12OfferContext, PaymentConstraints,
+	};
 	use lightning::ln::channel_state::{
 		ChannelCounterparty, ChannelShutdownState, CounterpartyForwardingInfo,
 	};
 	use lightning::ln::channelmanager::MIN_FINAL_CLTV_EXPIRY_DELTA;
 	use lightning::ln::types::ChannelId;
 	use lightning::offers::invoice_request::InvoiceRequestFields;
+	use lightning::offers::nonce::Nonce;
 	use lightning::offers::offer::OfferId;
 	use lightning::types::features::{ChannelFeatures, InitFeatures};
 	use lightning::types::payment::PaymentSecret;
 
 	use super::*;
 	use crate::logger::Logger;
+	use crate::payment::store::LSPS2Parameters;
 
 	#[derive(Clone)]
 	struct TestEntropy;
@@ -249,6 +270,18 @@ mod tests {
 	struct MockRouter {
 		calls: AtomicUsize,
 		path_kind: MockPathKind,
+		received_tlvs: Mutex<Option<ReceiveTlvs>>,
+	}
+
+	impl MockRouter {
+		fn new(path_kind: MockPathKind) -> Self {
+			Self { calls: AtomicUsize::new(0), path_kind, received_tlvs: Mutex::new(None) }
+		}
+
+		fn received_metadata(&self) -> BTreeMap<u64, Vec<u8>> {
+			let tlvs = self.received_tlvs.lock().unwrap();
+			tlvs.as_ref().unwrap().payment_context.payment_metadata().unwrap().clone()
+		}
 	}
 
 	#[derive(Clone, Copy)]
@@ -272,6 +305,7 @@ mod tests {
 			secp_ctx: &Secp256k1<T>,
 		) -> Result<Vec<BlindedPaymentPath>, ()> {
 			self.calls.fetch_add(1, Ordering::AcqRel);
+			*self.received_tlvs.lock().unwrap() = Some(tlvs.clone());
 			match self.path_kind {
 				MockPathKind::None => Err(()),
 				MockPathKind::DirectRecipient => BlindedPaymentPath::one_hop(
@@ -415,6 +449,186 @@ mod tests {
 			.encode_as_bolt12_payment_metadata()
 	}
 
+	const USER_METADATA_KEY: u64 = 7;
+
+	fn fee_limits() -> LSPS2Parameters {
+		LSPS2Parameters {
+			max_total_opening_fee_msat: Some(1_000),
+			max_proportional_opening_fee_ppm_msat: None,
+			min_opening_fee_msat: 0,
+		}
+	}
+
+	fn lease_parameters() -> LSPS2LeaseParameters {
+		LSPS2LeaseParameters {
+			lsp_node_id: pubkey(11),
+			intercept_scid: 42,
+			cltv_expiry_delta: 48,
+			payment_size_msat: Some(3_000),
+		}
+	}
+
+	fn payment_metadata_with_fee_limits() -> BTreeMap<u64, Vec<u8>> {
+		let mut metadata = PaymentMetadata {
+			lsps2_parameters: Some(fee_limits()),
+			lsps2_lease_parameters: Some(lease_parameters()),
+		}
+		.encode_as_bolt12_payment_metadata();
+		metadata.insert(USER_METADATA_KEY, vec![1, 2, 3]);
+		metadata
+	}
+
+	fn async_payment_tlvs(metadata: BTreeMap<u64, Vec<u8>>) -> ReceiveTlvs {
+		let mut tlvs = payment_tlvs(BTreeMap::new());
+		tlvs.payment_context = PaymentContext::AsyncBolt12Offer(AsyncBolt12OfferContext {
+			offer_nonce: Nonce::from_entropy_source(TestEntropy),
+			payment_metadata: Some(metadata),
+		});
+		tlvs
+	}
+
+	fn assert_fee_limits_withheld(inner_router: &MockRouter) {
+		let metadata = inner_router.received_metadata();
+		let decoded = PaymentMetadata::decode_from_bolt12_payment_metadata(&metadata).unwrap();
+		assert_eq!(
+			decoded.lsps2_parameters, None,
+			"ordinary payment paths must not carry LSPS2 fee limits"
+		);
+		assert_eq!(decoded.lsps2_lease_parameters, Some(lease_parameters()));
+		assert_eq!(metadata.get(&USER_METADATA_KEY), Some(&vec![1, 2, 3]));
+		assert_eq!(metadata.len(), 2);
+	}
+
+	#[test]
+	fn withholds_fee_limits_from_channel_backed_paths() {
+		for tlvs in [
+			payment_tlvs(payment_metadata_with_fee_limits()),
+			async_payment_tlvs(payment_metadata_with_fee_limits()),
+		] {
+			let router = LSPS2Router::new(
+				MockRouter::new(MockPathKind::ChannelBacked),
+				empty_graph(),
+				TestEntropy,
+			);
+
+			let paths = router
+				.create_blinded_payment_paths(
+					pubkey(10),
+					ReceiveAuthKey([3; 32]),
+					Vec::new(),
+					tlvs,
+					Some(3_000),
+					&Secp256k1::new(),
+				)
+				.unwrap();
+
+			assert_eq!(paths[0].introduction_node(), &IntroductionNode::NodeId(pubkey(12)));
+			assert_fee_limits_withheld(&router.inner_router);
+		}
+	}
+
+	#[test]
+	fn withholds_fee_limits_from_direct_recipient_path() {
+		let recipient = pubkey(10);
+		for tlvs in [
+			payment_tlvs(payment_metadata_with_fee_limits()),
+			async_payment_tlvs(payment_metadata_with_fee_limits()),
+		] {
+			let router = LSPS2Router::new(
+				MockRouter::new(MockPathKind::DirectRecipient),
+				announced_graph(recipient, true),
+				TestEntropy,
+			);
+
+			let paths = router
+				.create_blinded_payment_paths(
+					recipient,
+					ReceiveAuthKey([3; 32]),
+					vec![first_hop(3_000, None, None)],
+					tlvs,
+					Some(3_000),
+					&Secp256k1::new(),
+				)
+				.unwrap();
+
+			assert_eq!(paths[0].introduction_node(), &IntroductionNode::NodeId(recipient));
+			assert_fee_limits_withheld(&router.inner_router);
+		}
+	}
+
+	#[test]
+	fn jit_path_carries_fee_limits() {
+		let recipient = pubkey(10);
+		let secp_ctx = Secp256k1::new();
+		// Blinded payloads cannot be decrypted here, but the test entropy makes path construction
+		// deterministic, so the JIT path is compared against one built from known TLVs.
+		let jit_path = |tlvs: ReceiveTlvs| {
+			let payment_constraints =
+				PaymentConstraints { max_cltv_expiry: 148, htlc_minimum_msat: 3_000 };
+			let forward_node = PaymentForwardNode {
+				tlvs: ForwardTlvs {
+					short_channel_id: 42,
+					payment_relay: PaymentRelay {
+						cltv_expiry_delta: 48,
+						fee_proportional_millionths: 0,
+						fee_base_msat: 0,
+					},
+					payment_constraints,
+					features: BlindedHopFeatures::empty(),
+					next_blinding_override: None,
+				},
+				node_id: pubkey(11),
+				htlc_maximum_msat: 3_000,
+			};
+			BlindedPaymentPath::new(
+				&[forward_node],
+				recipient,
+				ReceiveAuthKey([3; 32]),
+				tlvs,
+				3_000,
+				LSPS2_MIN_FINAL_CLTV_EXPIRY_DELTA,
+				TestEntropy,
+				&secp_ctx,
+			)
+			.unwrap()
+		};
+
+		for (tlvs, path_kind) in [
+			(payment_tlvs(payment_metadata_with_fee_limits()), MockPathKind::None),
+			(payment_tlvs(payment_metadata_with_fee_limits()), MockPathKind::DirectRecipient),
+			(async_payment_tlvs(payment_metadata_with_fee_limits()), MockPathKind::None),
+		] {
+			let router = LSPS2Router::new(MockRouter::new(path_kind), empty_graph(), TestEntropy);
+
+			let paths = router
+				.create_blinded_payment_paths(
+					recipient,
+					ReceiveAuthKey([3; 32]),
+					Vec::new(),
+					tlvs.clone(),
+					Some(3_000),
+					&secp_ctx,
+				)
+				.unwrap();
+
+			assert_eq!(paths, vec![jit_path(tlvs.clone())], "JIT path must carry LSPS2 fee limits");
+
+			let mut withheld_tlvs = tlvs;
+			let withheld_metadata = router.inner_router.received_metadata();
+			match &mut withheld_tlvs.payment_context {
+				PaymentContext::Bolt12Offer(context) => {
+					context.payment_metadata = Some(withheld_metadata)
+				},
+				PaymentContext::AsyncBolt12Offer(context) => {
+					context.payment_metadata = Some(withheld_metadata)
+				},
+				PaymentContext::Bolt12Refund(_) => unreachable!(),
+			}
+			assert_fee_limits_withheld(&router.inner_router);
+			assert_ne!(paths, vec![jit_path(withheld_tlvs)]);
+		}
+	}
+
 	#[test]
 	fn constrains_fixed_jit_path_to_negotiated_amount() {
 		let lsp_node_id = pubkey(11);
@@ -425,7 +639,7 @@ mod tests {
 			payment_size_msat: Some(3_000),
 		};
 		let metadata = payment_metadata(parameters);
-		let inner_router = MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::None };
+		let inner_router = MockRouter::new(MockPathKind::None);
 		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy);
 
 		let paths = router
@@ -459,7 +673,7 @@ mod tests {
 			payment_size_msat: Some(3_000),
 		};
 		let metadata = payment_metadata(parameters);
-		let inner_router = MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::None };
+		let inner_router = MockRouter::new(MockPathKind::None);
 		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy);
 
 		assert!(router
@@ -483,7 +697,7 @@ mod tests {
 			payment_size_msat: None,
 		};
 		let metadata = payment_metadata(parameters);
-		let inner_router = MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::None };
+		let inner_router = MockRouter::new(MockPathKind::None);
 		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy);
 
 		let paths = router
@@ -511,8 +725,7 @@ mod tests {
 			payment_size_msat: Some(3_000),
 		};
 		let metadata = payment_metadata(parameters);
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::ChannelBacked };
+		let inner_router = MockRouter::new(MockPathKind::ChannelBacked);
 		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy);
 		let recipient = pubkey(10);
 
@@ -538,8 +751,7 @@ mod tests {
 	#[test]
 	fn rejects_insufficient_direct_recipient_fallback() {
 		let recipient = pubkey(10);
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy);
 
 		assert!(
@@ -566,8 +778,7 @@ mod tests {
 			cltv_expiry_delta: 48,
 			payment_size_msat: Some(3_000),
 		};
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, announced_graph(recipient, true), TestEntropy);
 
 		let paths = router
@@ -588,8 +799,7 @@ mod tests {
 	fn ignores_private_channel_capacity_for_direct_fallback() {
 		let recipient = pubkey(10);
 		let lsp_node_id = pubkey(11);
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, announced_graph(recipient, true), TestEntropy);
 
 		for payment_size_msat in [Some(3_000), None] {
@@ -635,8 +845,7 @@ mod tests {
 		};
 		let mut missing_forwarding_info = first_hop(3_000, None, None);
 		missing_forwarding_info.counterparty.forwarding_info = None;
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, announced_graph(recipient, true), TestEntropy);
 		let paths = router
 			.create_blinded_payment_paths(
@@ -668,8 +877,7 @@ mod tests {
 		// Too large for a blinded hop, but payers route to a direct path over the public graph.
 		let mut large_cltv_delta = first_hop(3_000, None, None);
 		large_cltv_delta.counterparty.forwarding_info.as_mut().unwrap().cltv_expiry_delta = 288;
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, announced_graph(recipient, true), TestEntropy);
 		let paths = router
 			.create_blinded_payment_paths(
@@ -700,8 +908,7 @@ mod tests {
 			payment_size_msat: Some(3_000),
 		};
 
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, announced_graph(recipient, false), TestEntropy);
 		let paths = router
 			.create_blinded_payment_paths(
@@ -731,8 +938,7 @@ mod tests {
 			cltv_expiry_delta: 48,
 			payment_size_msat: None,
 		};
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, announced_graph(recipient, true), TestEntropy);
 
 		let paths = router
@@ -759,8 +965,7 @@ mod tests {
 			cltv_expiry_delta: 48,
 			payment_size_msat: Some(3_000),
 		};
-		let inner_router =
-			MockRouter { calls: AtomicUsize::new(0), path_kind: MockPathKind::DirectRecipient };
+		let inner_router = MockRouter::new(MockPathKind::DirectRecipient);
 		let router = LSPS2Router::new(inner_router, empty_graph(), TestEntropy);
 
 		let paths = router

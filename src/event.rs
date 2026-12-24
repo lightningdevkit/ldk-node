@@ -3366,6 +3366,34 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn bolt12_lsps2_payment_metadata_of_ordinary_path_has_no_fee_limit() {
+		let mut metadata = PaymentMetadata {
+			lsps2_parameters: Some(LSPS2Parameters {
+				max_total_opening_fee_msat: Some(1_000),
+				max_proportional_opening_fee_ppm_msat: None,
+				min_opening_fee_msat: 0,
+			}),
+			lsps2_lease_parameters: None,
+		}
+		.encode_as_bolt12_payment_metadata();
+		assert_eq!(
+			EventHandler::<Arc<TestLogger>>::lsps2_bolt12_max_total_opening_fee_msat(
+				&metadata, 99_000, 1_000,
+			),
+			Some(1_000)
+		);
+
+		PaymentMetadata::strip_lsps2_parameters_from_bolt12_payment_metadata(&mut metadata);
+
+		assert_eq!(
+			EventHandler::<Arc<TestLogger>>::lsps2_bolt12_max_total_opening_fee_msat(
+				&metadata, 99_000, 1_000,
+			),
+			None
+		);
+	}
+
 	fn test_node_and_event_handler() -> (crate::Node, EventHandler<Arc<Logger>>) {
 		let mut builder = NodeBuilder::from_config(Config::default());
 		builder.set_log_facade_logger();
