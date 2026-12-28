@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use bitcoin::address::NetworkUnchecked;
@@ -46,6 +46,7 @@ use ldk_node::config::{
 };
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::liquidity::LSPS2ServiceConfig;
+use ldk_node::logger::{LogRecord, LogWriter};
 use ldk_node::payment::{
 	ConfirmationStatus, ForwardedPaymentId, OnchainPaymentResult, PayerProofOptions,
 	PaymentDetails, PaymentDirection, PaymentKind, PaymentStatus, TransactionType,
@@ -8950,6 +8951,7 @@ async fn setup_lsps2_nodes<S: PaginatedKVStore + Send + Sync + 'static>(
 		service_store,
 		service_funds_sat,
 		client_trusts_0conf,
+		None,
 	)
 	.await;
 	(service_node, client_node, payer_node)
@@ -8957,7 +8959,7 @@ async fn setup_lsps2_nodes<S: PaginatedKVStore + Send + Sync + 'static>(
 
 async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync + 'static>(
 	bitcoind: &BitcoinD, electrsd: &ElectrsD, service_store: S, service_funds_sat: u64,
-	client_trusts_0conf: bool,
+	client_trusts_0conf: bool, client_logger: Option<Arc<dyn LogWriter>>,
 ) -> (TestNode, TestNode, TestNode, TestConfig) {
 	let esplora_url = format!("http://{}", electrsd.esplora_url.as_ref().unwrap());
 
@@ -8997,6 +8999,9 @@ async fn setup_lsps2_nodes_with_client_config<S: PaginatedKVStore + Send + Sync 
 		None,
 		client_trusts_0conf,
 	);
+	if let Some(client_logger) = client_logger {
+		client_builder.set_custom_logger(client_logger);
+	}
 	let client_node = client_builder.build(client_config.node_entropy.into()).unwrap();
 	client_node.start().unwrap();
 
@@ -9128,6 +9133,99 @@ async fn lsps2_service_fails_payment_if_it_cannot_open_channel() {
 	expect_payment_received_event!(client_node, jit_amount_msat * 99 / 100);
 }
 
+/// Holds back the client's answers to `open_channel` until the sender is dropped.
+struct HeldOpenChannel(Mutex<mpsc::Receiver<()>>);
+
+impl LogWriter for HeldOpenChannel {
+	fn log(&self, record: LogRecord) {
+		if record.args.to_string().contains("Received message OpenChannel") {
+			let timeout = Duration::from_secs(common::INTEROP_TIMEOUT_SECS);
+			tokio::task::block_in_place(|| {
+				let _ = self.0.lock().unwrap().recv_timeout(timeout);
+			});
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn lsps2_service_retains_anchor_reserve_on_concurrent_purchases() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
+	let (release, held) = mpsc::channel();
+	let coin_sat = 55_000;
+	let (service_node, client_node, payer_node, _) = setup_lsps2_nodes_with_client_config(
+		&bitcoind,
+		&electrsd,
+		service_store,
+		coin_sat,
+		true,
+		Some(Arc::new(HeldOpenChannel(Mutex::new(held)))),
+	)
+	.await;
+
+	// With four equal coins, the first channel spends three and leaves one for the second.
+	let addresses = (0..3).map(|_| service_node.onchain_payment().new_address().unwrap()).collect();
+	distribute_funds_unconfirmed(
+		&bitcoind.client,
+		&electrsd.client,
+		addresses,
+		Amount::from_sat(coin_sat),
+	)
+	.await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+
+	let wait_for_channel_count = |count| {
+		let service_node = &service_node;
+		async move {
+			tokio::time::timeout(Duration::from_secs(common::INTEROP_TIMEOUT_SECS), async {
+				while service_node.list_channels().len() != count {
+					tokio::time::sleep(Duration::from_millis(100)).await;
+				}
+			})
+			.await
+			.expect("the service should open the channel")
+		}
+	};
+	let description = Bolt11InvoiceDescription::Direct(Description::new(String::new()).unwrap());
+	let jit_invoice = |amount_msat| {
+		client_node
+			.bolt11_payment()
+			.receive_via_jit_channel(amount_msat, &description.clone().into(), 1024)
+			.unwrap()
+	};
+
+	// The first channel only fits if the reserve of the second, still unfunded one isn't counted.
+	let (first_invoice, second_invoice) = (jit_invoice(138_000_000), jit_invoice(45_000_000));
+	let first_payment_id = payer_node.bolt11_payment().send(&first_invoice, None).unwrap();
+	wait_for_channel_count(2).await;
+	let second_payment_id = payer_node.bolt11_payment().send(&second_invoice, None).unwrap();
+	wait_for_channel_count(3).await;
+	drop(release);
+
+	for _ in 0..2 {
+		match payer_node.next_event_async().await {
+			Event::PaymentSuccessful { payment_id, .. } => assert_eq!(payment_id, first_payment_id),
+			Event::PaymentFailed { payment_id, .. } => assert_eq!(payment_id, second_payment_id),
+			event => panic!("payer_node got unexpected event: {:?}", event),
+		}
+		payer_node.event_handled().unwrap();
+	}
+
+	let channels = service_node.list_channels();
+	let jit_channels: Vec<_> =
+		channels.iter().filter(|c| c.counterparty.node_id == client_node.node_id()).collect();
+	assert_eq!(jit_channels.len(), 1);
+	assert_eq!(jit_channels[0].channel_value_sats, 150_282);
+
+	wait_for_tx(&electrsd.client, jit_channels[0].funding_txo.unwrap().txid).await;
+	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 1).await;
+	service_node.sync_wallets().unwrap();
+	let balances = service_node.list_balances();
+	assert_eq!(balances.total_anchor_channels_reserve_sats, 50_000);
+	assert!(balances.total_onchain_balance_sats >= balances.total_anchor_channels_reserve_sats);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lsps2_service_fails_payment_if_client_is_disconnected() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
@@ -9179,8 +9277,15 @@ async fn lsps2_client_receives_jit_payment_before_discovering_lsp() {
 	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
 	let service_store = TestSyncStore::new(random_config().node_config.storage_dir_path.into());
 	let (service_node, client_node, payer_node, client_config) =
-		setup_lsps2_nodes_with_client_config(&bitcoind, &electrsd, service_store, 10_000_000, true)
-			.await;
+		setup_lsps2_nodes_with_client_config(
+			&bitcoind,
+			&electrsd,
+			service_store,
+			10_000_000,
+			true,
+			None,
+		)
+		.await;
 	let service_node_id = service_node.node_id();
 	let service_addr = service_node.listening_addresses().unwrap().first().unwrap().clone();
 	let client_node_id = client_node.node_id();

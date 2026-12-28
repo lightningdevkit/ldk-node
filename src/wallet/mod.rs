@@ -1893,8 +1893,8 @@ impl Wallet {
 	}
 
 	pub(crate) async fn create_funding_transaction(
-		&self, output_script: ScriptBuf, amount: Amount, confirmation_target: ConfirmationTarget,
-		locktime: LockTime, fee_rate: Option<FeeRate>,
+		&self, output_script: ScriptBuf, amount: Amount, cur_anchor_reserve_sats: u64,
+		confirmation_target: ConfirmationTarget, locktime: LockTime, fee_rate: Option<FeeRate>,
 	) -> Result<Transaction, Error> {
 		// Use the set fee_rate or default to fee estimation.
 		let fee_rate =
@@ -1915,6 +1915,33 @@ impl Wallet {
 					return Err(err.into());
 				},
 			};
+
+			// Check the reserve again, as other channels may have been funded since this one was opened.
+			let (_, spendable_sats) = self.get_balances_inner(&locked_wallet, 0)?;
+			let spent_sats: u64 = psbt
+				.unsigned_tx
+				.input
+				.iter()
+				.filter_map(|txin| locked_wallet.get_utxo(txin.previous_output))
+				.filter(|utxo| {
+					utxo.chain_position.is_confirmed() || utxo.keychain == KeychainKind::Internal
+				})
+				.map(|utxo| utxo.txout.value.to_sat())
+				.sum();
+			let (_, change) = locked_wallet.sent_and_received(&psbt.unsigned_tx);
+			let retained_sats =
+				spendable_sats.saturating_sub(spent_sats).saturating_add(change.to_sat());
+			// As when draining the wallet, a reserve below the dust limit isn't retained.
+			if cur_anchor_reserve_sats > DUST_LIMIT_SATS && retained_sats < cur_anchor_reserve_sats
+			{
+				log_error!(
+					self.logger,
+					"Unable to fund channel due to insufficient funds. Retained: {}sats, Required anchor reserve: {}sats",
+					retained_sats,
+					cur_anchor_reserve_sats,
+				);
+				return Err(Error::InsufficientFunds);
+			}
 
 			match locked_wallet.sign_with_signers(
 				&mut psbt,
@@ -13406,6 +13433,7 @@ mod tests {
 			.create_funding_transaction(
 				funding_script,
 				Amount::from_sat(amount_sat),
+				0,
 				ConfirmationTarget::ChannelFunding,
 				LockTime::ZERO,
 				None,
@@ -13454,6 +13482,37 @@ mod tests {
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
 		assert!(all_locked(&wallet, &first) && all_locked(&wallet, &second));
+	}
+
+	#[tokio::test]
+	async fn funding_transaction_retains_anchor_reserve() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
+
+		let fund = |amount_sat| {
+			wallet.create_funding_transaction(
+				ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7; 32])),
+				Amount::from_sat(amount_sat),
+				25_000,
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				None,
+			)
+		};
+
+		// The wallet holds 90,000 sats, so only the fee would come out of the reserve.
+		assert_eq!(fund(65_000).await.unwrap_err(), Error::InsufficientFunds);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+
+		// An unconfirmed deposit can fund the channel while the confirmed coins cover the reserve.
+		let deposit = wallet_paying_tx(&wallet, 2);
+		apply_unconfirmed_txs(&wallet, [(deposit, 1)]);
+		let fee_rate = wallet.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let max_amount_sat = wallet.get_max_funding_amount(25_000, fee_rate).unwrap();
+		assert!(max_amount_sat > 90_000);
+		fund(max_amount_sat).await.unwrap();
+		assert_eq!(locked_outpoint_count(&wallet), 2);
 	}
 
 	#[tokio::test]
