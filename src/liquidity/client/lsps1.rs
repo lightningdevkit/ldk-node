@@ -384,8 +384,87 @@ where
 					log_error!(self.logger, "Received unexpected LSPS1Client::OrderStatus event!");
 				}
 			},
-			_ => {
-				log_error!(self.logger, "Received unexpected LSPS1Client liquidity event!");
+			LSPS1ClientEvent::SupportedOptionsRequestFailed {
+				request_id,
+				counterparty_node_id,
+				error,
+			} => {
+				if self
+					.lsp_nodes
+					.read()
+					.expect("lock")
+					.iter()
+					.any(|n| n.node_id == counterparty_node_id)
+				{
+					log_error!(
+						self.logger,
+						"Liquidity request {:?} was refused by the LSP ({}): {}",
+						request_id,
+						error.code,
+						error.message
+					);
+					// Dropping the oneshot sender completes the waiting caller with LiquidityRequestFailed.
+					if self
+						.pending_opening_params_requests
+						.lock()
+						.expect("lock")
+						.remove(&request_id)
+						.is_none()
+					{
+						log_error!(
+							self.logger,
+							"Received response from liquidity service for unknown request."
+						);
+					}
+				} else {
+					log_error!(
+						self.logger,
+						"Received unexpected LSPS1Client::SupportedOptionsRequestFailed event!"
+					);
+				}
+			},
+			LSPS1ClientEvent::OrderRequestFailed { request_id, counterparty_node_id, error } => {
+				if self
+					.lsp_nodes
+					.read()
+					.expect("lock")
+					.iter()
+					.any(|n| n.node_id == counterparty_node_id)
+				{
+					log_error!(
+						self.logger,
+						"Liquidity request {:?} was refused by the LSP ({}): {}",
+						request_id,
+						error.code,
+						error.message
+					);
+					// Dropping the oneshot sender completes the waiting caller with LiquidityRequestFailed.
+					let mut removed = self
+						.pending_create_order_requests
+						.lock()
+						.expect("lock")
+						.remove(&request_id)
+						.is_some();
+					if !removed {
+						removed = self
+							.pending_check_order_status_requests
+							.lock()
+							.expect("lock")
+							.remove(&request_id)
+							.is_some();
+					}
+					if !removed {
+						log_error!(
+							self.logger,
+							"Received response from liquidity service for unknown request."
+						);
+					}
+				} else {
+					log_error!(
+						self.logger,
+						"Received unexpected LSPS1Client::OrderRequestFailed event!"
+					);
+				}
 			},
 		}
 	}
@@ -557,5 +636,230 @@ impl LSPS1Liquidity {
 			liquidity_source.lsps1_check_order_status(order_id, lsp_node_id).await
 		})?;
 		Ok(response)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::future::{poll_fn, Future};
+	use std::str::FromStr;
+	use std::task::Poll;
+
+	use lightning_liquidity::lsps0::ser::LSPSResponseError;
+
+	use super::*;
+	use crate::builder::NodeBuilder;
+	use crate::entropy::NodeEntropy;
+	use crate::io::test_utils::InMemoryStore;
+
+	fn rejection_test_node() -> (crate::Node, PublicKey) {
+		let node_id =
+			"0276607124ebe6a6c9338517b6f485825b27c2dcc0b9fc2aa6a4c0df91194e5993".parse().unwrap();
+		let mut builder = NodeBuilder::new();
+		builder.set_log_facade_logger();
+		// An unsupported address makes connection attempts fail without network I/O.
+		builder.add_liquidity_source(
+			node_id,
+			lightning::ln::msgs::SocketAddress::OnionV2([0; 12]),
+			None,
+			false,
+		);
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+		let client = node.liquidity_source.lsps1_client();
+		client.lsp_nodes.write().unwrap()[0].supported_protocols = Some(vec![1]);
+		(node, node_id)
+	}
+
+	fn rejected_error() -> LSPSResponseError {
+		LSPSResponseError { code: 1, message: "request rejected".into(), data: None }
+	}
+
+	fn accepting_options() -> LSPS1Options {
+		LSPS1Options {
+			min_required_channel_confirmations: 1,
+			min_funding_confirms_within_blocks: 6,
+			supports_zero_channel_reserve: true,
+			max_channel_expiry_blocks: 1_000,
+			min_initial_client_balance_sat: 1_000,
+			max_initial_client_balance_sat: 1_000_000,
+			min_initial_lsp_balance_sat: 1_000,
+			max_initial_lsp_balance_sat: 1_000_000,
+			min_channel_balance_sat: 20_000,
+			max_channel_balance_sat: 2_000_000,
+		}
+	}
+
+	fn refund_address(network: bitcoin::Network) -> bitcoin::Address {
+		bitcoin::Address::from_str("bc1qwe94y974pjl9kg5afg8tmsc0nz4hct04u78hdhukxvnnphgu48hs9lx3k5")
+			.unwrap()
+			.require_network(network)
+			.unwrap()
+	}
+
+	#[test]
+	fn lsps1_opening_params_refusal_completes_request() {
+		let (node, node_id) = rejection_test_node();
+		let client = node.liquidity_source.lsps1_client();
+		node.runtime.block_on(async {
+			let request = client.lsps1_request_opening_params(&node_id);
+			tokio::pin!(request);
+			poll_fn(|cx| {
+				assert!(request.as_mut().poll(cx).is_pending());
+				Poll::Ready(())
+			})
+			.await;
+			let request_id = client
+				.pending_opening_params_requests
+				.lock()
+				.unwrap()
+				.keys()
+				.next()
+				.unwrap()
+				.clone();
+			client
+				.handle_event(LSPS1ClientEvent::SupportedOptionsRequestFailed {
+					request_id,
+					counterparty_node_id: node_id,
+					error: rejected_error(),
+				})
+				.await;
+			let result = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+			let Poll::Ready(Err(error)) = result else {
+				panic!("rejection must complete the request immediately: {result:?}");
+			};
+			assert_eq!(error, Error::LiquidityRequestFailed);
+			assert!(client.pending_opening_params_requests.lock().unwrap().is_empty());
+		});
+	}
+
+	#[test]
+	fn lsps1_check_order_status_refusal_completes_request() {
+		let (node, node_id) = rejection_test_node();
+		let client = node.liquidity_source.lsps1_client();
+		node.runtime.block_on(async {
+			let request =
+				client.lsps1_check_order_status(LSPS1OrderId("order-1".to_string()), node_id);
+			tokio::pin!(request);
+			poll_fn(|cx| {
+				assert!(request.as_mut().poll(cx).is_pending());
+				Poll::Ready(())
+			})
+			.await;
+			let request_id = client
+				.pending_check_order_status_requests
+				.lock()
+				.unwrap()
+				.keys()
+				.next()
+				.unwrap()
+				.clone();
+			client
+				.handle_event(LSPS1ClientEvent::OrderRequestFailed {
+					request_id,
+					counterparty_node_id: node_id,
+					error: rejected_error(),
+				})
+				.await;
+			let result = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+			let Poll::Ready(Err(error)) = result else {
+				panic!("rejection must complete the request immediately: {result:?}");
+			};
+			assert_eq!(error, Error::LiquidityRequestFailed);
+			assert!(client.pending_check_order_status_requests.lock().unwrap().is_empty());
+		});
+	}
+
+	#[test]
+	fn lsps1_request_channel_refusal_completes_request() {
+		let (node, node_id) = rejection_test_node();
+		let client = node.liquidity_source.lsps1_client();
+		let refund_address = refund_address(node.config.network);
+		node.runtime.block_on(async {
+			let request =
+				client.lsps1_request_channel(100_000, 50_000, 144, false, refund_address, &node_id);
+			tokio::pin!(request);
+			poll_fn(|cx| {
+				assert!(request.as_mut().poll(cx).is_pending());
+				Poll::Ready(())
+			})
+			.await;
+			let request_id = client
+				.pending_opening_params_requests
+				.lock()
+				.unwrap()
+				.keys()
+				.next()
+				.unwrap()
+				.clone();
+			client
+				.handle_event(LSPS1ClientEvent::SupportedOptionsReady {
+					request_id,
+					counterparty_node_id: node_id,
+					supported_options: accepting_options(),
+				})
+				.await;
+			let after_options = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+			assert!(
+				after_options.is_pending(),
+				"accepted opening params must move the request on to create_order: {after_options:?}"
+			);
+			let request_id =
+				client.pending_create_order_requests.lock().unwrap().keys().next().unwrap().clone();
+			client
+				.handle_event(LSPS1ClientEvent::OrderRequestFailed {
+					request_id,
+					counterparty_node_id: node_id,
+					error: rejected_error(),
+				})
+				.await;
+			let result = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+			let Poll::Ready(Err(error)) = result else {
+				panic!("rejection must complete the request immediately: {result:?}");
+			};
+			assert_eq!(error, Error::LiquidityRequestFailed);
+			assert!(client.pending_create_order_requests.lock().unwrap().is_empty());
+		});
+	}
+
+	#[test]
+	fn lsps1_refusal_from_unconfigured_peer_leaves_request_pending() {
+		let (node, node_id) = rejection_test_node();
+		let client = node.liquidity_source.lsps1_client();
+		let other_node_id: PublicKey =
+			"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".parse().unwrap();
+		node.runtime.block_on(async {
+			let request = client.lsps1_request_opening_params(&node_id);
+			tokio::pin!(request);
+			poll_fn(|cx| {
+				assert!(request.as_mut().poll(cx).is_pending());
+				Poll::Ready(())
+			})
+			.await;
+			let request_id = client
+				.pending_opening_params_requests
+				.lock()
+				.unwrap()
+				.keys()
+				.next()
+				.unwrap()
+				.clone();
+			client
+				.handle_event(LSPS1ClientEvent::SupportedOptionsRequestFailed {
+					request_id,
+					counterparty_node_id: other_node_id,
+					error: rejected_error(),
+				})
+				.await;
+			let result = poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+			assert!(
+				result.is_pending(),
+				"a refusal from a peer that is not a configured LSP must leave the request pending: {result:?}"
+			);
+			assert_eq!(client.pending_opening_params_requests.lock().unwrap().len(), 1);
+		});
 	}
 }
