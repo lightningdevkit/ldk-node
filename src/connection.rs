@@ -18,8 +18,12 @@ use crate::logger::{log_debug, log_error, log_info, log_warn, LdkLogger};
 use crate::types::{KeysManager, PeerManager};
 use crate::Error;
 
-type PendingConnections =
-	Mutex<HashMap<PublicKey, Vec<tokio::sync::oneshot::Sender<Result<(), Error>>>>>;
+struct PendingConnection {
+	addr: SocketAddress,
+	subscribers: Vec<tokio::sync::oneshot::Sender<Result<(), Error>>>,
+}
+
+type PendingConnections = Mutex<HashMap<PublicKey, PendingConnection>>;
 
 struct PendingConnectionGuard<'a> {
 	pending_connections: &'a PendingConnections,
@@ -43,12 +47,20 @@ impl Drop for PendingConnectionGuard<'_> {
 			return;
 		}
 		let mut pending_connections = self.pending_connections.lock().expect("lock");
-		if let Some(subscribers) = pending_connections.remove(&self.node_id) {
-			for subscriber in subscribers {
+		if let Some(pending_connection) = pending_connections.remove(&self.node_id) {
+			for subscriber in pending_connection.subscribers {
 				let _ = subscriber.send(Err(Error::ConnectionFailed));
 			}
 		}
 	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectPeerResult {
+	/// We established an outbound connection to the given address.
+	Dialed,
+	/// The peer is connected, but not via an outbound connection to the given address.
+	NotDialed,
 }
 
 pub(crate) struct ConnectionManager<L: Deref + Clone + Sync + Send>
@@ -83,14 +95,38 @@ where
 		}
 	}
 
+	/// Connects to the peer unless it is already connected.
+	///
+	/// If an attempt to a different address is already in flight and fails, we retry with `addr`.
 	pub(crate) async fn connect_peer_if_necessary(
 		&self, node_id: PublicKey, addr: SocketAddress,
-	) -> Result<(), Error> {
-		if self.peer_manager.peer_by_node_id(&node_id).is_some() {
-			return Ok(());
-		}
+	) -> Result<ConnectPeerResult, Error> {
+		loop {
+			if self.peer_manager.peer_by_node_id(&node_id).is_some() {
+				return Ok(ConnectPeerResult::NotDialed);
+			}
 
-		self.do_connect_peer(node_id, addr).await
+			let (pending_addr, pending_connection_ready_receiver) =
+				match self.register_or_subscribe_pending_connection(&node_id, &addr) {
+					Some(pending) => pending,
+					None => return self.do_connect_peer_as_pending_owner(node_id, addr).await,
+				};
+
+			match self.recv_pending_connection(pending_connection_ready_receiver).await? {
+				Ok(()) => return Ok(ConnectPeerResult::NotDialed),
+				Err(e) if pending_addr == addr => return Err(e),
+				Err(e) => {
+					log_debug!(
+						self.logger,
+						"Failed to connect to peer {}@{}, retrying via {}: {}",
+						node_id,
+						pending_addr,
+						addr,
+						e
+					);
+				},
+			}
+		}
 	}
 
 	pub(crate) fn disconnect_peer(&self, node_id: PublicKey) {
@@ -102,27 +138,29 @@ where
 	) -> Result<(), Error> {
 		// If another task is already connecting, subscribe to its result instead of starting a
 		// duplicate attempt.
-		if let Some(pending_connection_ready_receiver) =
-			self.register_or_subscribe_pending_connection(&node_id)
+		if let Some((_, pending_connection_ready_receiver)) =
+			self.register_or_subscribe_pending_connection(&node_id, &addr)
 		{
-			return pending_connection_ready_receiver.await.map_err(|e| {
-				debug_assert!(false, "Failed to receive connection result: {:?}", e);
-				log_error!(self.logger, "Failed to receive connection result: {:?}", e);
-				Error::ConnectionFailed
-			})?;
+			return self.recv_pending_connection(pending_connection_ready_receiver).await?;
 		}
 
+		self.do_connect_peer_as_pending_owner(node_id, addr).await.map(|_| ())
+	}
+
+	async fn do_connect_peer_as_pending_owner(
+		&self, node_id: PublicKey, addr: SocketAddress,
+	) -> Result<ConnectPeerResult, Error> {
 		let mut pending_connection =
 			PendingConnectionGuard::new(&self.pending_connections, node_id);
 		let res = self.do_connect_peer_internal(node_id, addr).await;
-		self.propagate_result_to_subscribers(&node_id, res);
+		self.propagate_result_to_subscribers(&node_id, res.map(|_| ()));
 		pending_connection.disarm();
 		res
 	}
 
 	async fn do_connect_peer_internal(
 		&self, node_id: PublicKey, addr: SocketAddress,
-	) -> Result<(), Error> {
+	) -> Result<ConnectPeerResult, Error> {
 		if self.disable_lightning_connections {
 			log_warn!(self.logger, "Lightning peer connections are disabled.");
 			return Err(Error::ConnectionFailed);
@@ -257,7 +295,7 @@ where
 
 	async fn await_connection<F, CF>(
 		&self, connection_future: F, node_id: PublicKey, addr: SocketAddress,
-	) -> Result<(), Error>
+	) -> Result<ConnectPeerResult, Error>
 	where
 		F: std::future::Future<Output = Option<CF>>,
 		CF: std::future::Future<Output = ()>,
@@ -275,7 +313,10 @@ where
 					};
 
 					match self.peer_manager.peer_by_node_id(&node_id) {
-						Some(_) => break Ok(()),
+						Some(peer) if peer.is_inbound_connection => {
+							break Ok(ConnectPeerResult::NotDialed)
+						},
+						Some(_) => break Ok(ConnectPeerResult::Dialed),
 						None => continue,
 					}
 				}
@@ -287,19 +328,32 @@ where
 		}
 	}
 
+	async fn recv_pending_connection(
+		&self, pending: tokio::sync::oneshot::Receiver<Result<(), Error>>,
+	) -> Result<Result<(), Error>, Error> {
+		pending.await.map_err(|e| {
+			debug_assert!(false, "Failed to receive connection result: {:?}", e);
+			log_error!(self.logger, "Failed to receive connection result: {:?}", e);
+			Error::ConnectionFailed
+		})
+	}
+
+	/// Returns the address of the attempt already in flight, if any, along with a receiver for
+	/// its result. Otherwise, registers an attempt to `addr` and returns `None`.
 	fn register_or_subscribe_pending_connection(
-		&self, node_id: &PublicKey,
-	) -> Option<tokio::sync::oneshot::Receiver<Result<(), Error>>> {
+		&self, node_id: &PublicKey, addr: &SocketAddress,
+	) -> Option<(SocketAddress, tokio::sync::oneshot::Receiver<Result<(), Error>>)> {
 		let mut pending_connections_lock = self.pending_connections.lock().expect("lock");
 		match pending_connections_lock.entry(*node_id) {
 			hash_map::Entry::Occupied(mut entry) => {
 				let (tx, rx) = tokio::sync::oneshot::channel();
-				entry.get_mut().retain(|subscriber| !subscriber.is_closed());
-				entry.get_mut().push(tx);
-				Some(rx)
+				let pending_connection = entry.get_mut();
+				pending_connection.subscribers.retain(|subscriber| !subscriber.is_closed());
+				pending_connection.subscribers.push(tx);
+				Some((pending_connection.addr.clone(), rx))
 			},
 			hash_map::Entry::Vacant(entry) => {
-				entry.insert(Vec::new());
+				entry.insert(PendingConnection { addr: addr.clone(), subscribers: Vec::new() });
 				None
 			},
 		}
@@ -308,8 +362,8 @@ where
 	fn propagate_result_to_subscribers(&self, node_id: &PublicKey, res: Result<(), Error>) {
 		// Send the result to any other tasks that might be waiting on it by now.
 		let mut pending_connections_lock = self.pending_connections.lock().expect("lock");
-		if let Some(connection_ready_senders) = pending_connections_lock.remove(node_id) {
-			for sender in connection_ready_senders {
+		if let Some(pending_connection) = pending_connections_lock.remove(node_id) {
+			for sender in pending_connection.subscribers {
 				let _ = sender.send(res).map_err(|e| {
 					log_error!(
 						self.logger,
@@ -332,7 +386,11 @@ mod tests {
 			"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".parse().unwrap();
 		let pending_connections = Mutex::new(HashMap::new());
 		let (sender, mut receiver) = tokio::sync::oneshot::channel();
-		pending_connections.lock().expect("lock").insert(node_id, vec![sender]);
+		let addr = SocketAddress::TcpIpV4 { addr: [127, 0, 0, 1], port: 9735 };
+		pending_connections
+			.lock()
+			.expect("lock")
+			.insert(node_id, PendingConnection { addr, subscribers: vec![sender] });
 
 		let connection_guard = PendingConnectionGuard::new(&pending_connections, node_id);
 		drop(connection_guard);
