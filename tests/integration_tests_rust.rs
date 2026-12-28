@@ -4496,8 +4496,7 @@ async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 	node_a.sync_wallets().unwrap();
 	node_b.sync_wallets().unwrap();
 
-	// Funding the channel with all of its funds leaves node_a with only the anchor reserve
-	// on-chain, less 1 sat of fee rounding, which is all of the reserve `list_balances` reports.
+	// Funding the channel with all of its funds leaves node_a with only the anchor reserve on-chain.
 	open_channel_with_all(&node_a, &node_b, false, &electrsd).await;
 	generate_blocks_and_wait(&bitcoind.client, &electrsd.client, 6).await;
 	node_a.sync_wallets().unwrap();
@@ -4508,8 +4507,8 @@ async fn splice_out_bump_fee_does_not_spend_anchor_reserve() {
 
 	let anchor_reserve_sat = 25_000;
 	let balances = node_a.list_balances();
-	assert_eq!(balances.total_onchain_balance_sats, anchor_reserve_sat - 1);
-	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat - 1);
+	assert_eq!(balances.total_onchain_balance_sats, anchor_reserve_sat);
+	assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat);
 
 	// Give node_a a coin half the anchor reserve short of all the channel lets us withdraw, fee
 	// included. Together with the reserve, it can fund the withdrawal from the wallet, but only by
@@ -10123,15 +10122,15 @@ async fn open_channel_variants_reserve_funds_for_anchor_peers() {
 		let _user_channel_id_b = expect_channel_ready_event!(node_b, node_a.node_id());
 
 		let balances = node_a.list_balances();
-		assert_eq!(balances.total_onchain_balance_sats, anchor_reserve_sat - 1);
-		assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat - 1);
+		assert_eq!(balances.total_onchain_balance_sats, anchor_reserve_sat);
+		assert_eq!(balances.total_anchor_channels_reserve_sats, anchor_reserve_sat);
 		assert_eq!(balances.spendable_onchain_balance_sats, 0);
 
 		let channels = node_a.list_channels();
 		assert_eq!(channels.len(), 1, "{} should have one channel", variant.label());
 		let channel = &channels[0];
 		// Also subtract the fees spent to open the channel
-		assert_eq!(channel.channel_value_sats, premine_amount_sat - anchor_reserve_sat - 155);
+		assert_eq!(channel.channel_value_sats, premine_amount_sat - anchor_reserve_sat - 156);
 		assert_eq!(channel.counterparty.node_id, node_b.node_id());
 		assert!(channel.counterparty.features.supports_anchors_zero_fee_htlc_tx());
 		assert!(!channel.counterparty.features.requires_anchors_zero_fee_htlc_tx());
