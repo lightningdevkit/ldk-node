@@ -330,16 +330,18 @@ where
 								request_id,
 								counterparty_node_id
 							);
-							lsps2_service_handler.invalid_token_provided(&counterparty_node_id, request_id.clone()).unwrap_or_else(|e| {
-								debug_assert!(false, "Failed to reject LSPS2 request. This should never happen.");
-								log_error!(
-									self.logger,
-									"Failed to reject LSPS2 request {:?} from counterparty {} due to: {:?}. This should never happen.",
-									request_id,
-									counterparty_node_id,
-									e
-								);
-							});
+							lsps2_service_handler
+								.invalid_token_provided(&counterparty_node_id, request_id.clone())
+								.unwrap_or_else(|e| {
+									// The client may have disconnected already, so its request can be gone.
+									log_error!(
+										self.logger,
+										"Failed to reject LSPS2 request {:?} from counterparty {} due to: {:?}.",
+										request_id,
+										counterparty_node_id,
+										e
+									);
+								});
 							return;
 						}
 					}
@@ -632,5 +634,47 @@ where
 				}
 			},
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use lightning_liquidity::lsps0::ser::LSPSRequestId;
+
+	use super::*;
+	use crate::builder::NodeBuilder;
+	use crate::entropy::NodeEntropy;
+	use crate::io::test_utils::InMemoryStore;
+
+	#[test]
+	fn rejecting_get_info_after_client_left_does_not_panic() {
+		let counterparty_node_id =
+			"0276607124ebe6a6c9338517b6f485825b27c2dcc0b9fc2aa6a4c0df91194e5993".parse().unwrap();
+		let mut builder = NodeBuilder::from_config(Config::default());
+		builder.set_log_facade_logger();
+		builder.enable_liquidity_provider(LSPS2ServiceConfig {
+			require_token: Some("secret".to_string()),
+			advertise_service: false,
+			channel_opening_fee_ppm: 10_000,
+			channel_over_provisioning_ppm: 100_000,
+			max_payment_size_msat: 1_000_000_000,
+			min_payment_size_msat: 0,
+			min_channel_lifetime: 100,
+			min_channel_opening_fee_msat: 0,
+			max_client_to_self_delay: 1024,
+			client_trusts_lsp: false,
+			disable_client_reserve: false,
+		});
+		#[cfg(not(feature = "uniffi"))]
+		let entropy = NodeEntropy::from_seed_bytes([42; 64]);
+		#[cfg(feature = "uniffi")]
+		let entropy = NodeEntropy::from_seed_bytes(vec![42; 64]).unwrap();
+		let node = builder.build_with_store(entropy, InMemoryStore::new()).unwrap();
+		let service = node.liquidity_source.lsps2_service();
+		node.runtime.block_on(service.handle_event(LSPS2ServiceEvent::GetInfo {
+			request_id: LSPSRequestId("missing".to_string()),
+			counterparty_node_id,
+			token: None,
+		}));
 	}
 }
