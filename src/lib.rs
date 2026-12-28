@@ -973,7 +973,11 @@ impl Node {
 						let ls = Arc::clone(&retry_ls);
 						let logger = Arc::clone(&retry_logger);
 						discovery_set.spawn(async move {
-							connect_and_discover_lsp(&cm, &ls, &logger, node_id, address).await;
+							if is_scheduled_retry {
+								connect_and_discover_lsp(&cm, &ls, &logger, node_id, address).await;
+							} else {
+								discover_lsp(&ls, &logger, node_id).await;
+							}
 						});
 					}
 					discovery_set.join_all().await;
@@ -3330,6 +3334,12 @@ async fn connect_and_discover_lsp(
 		log_debug!(logger, "Failed to connect to LSP {} for protocol discovery: {}", node_id, e);
 		return;
 	}
+	discover_lsp(liquidity_source, logger, node_id).await;
+}
+
+async fn discover_lsp(
+	liquidity_source: &LiquiditySource<Arc<Logger>>, logger: &Logger, node_id: PublicKey,
+) {
 	match liquidity_source.discover_lsp_protocols(&node_id).await {
 		Ok(protocols) => {
 			log_info!(logger, "Discovered protocols for LSP {}: {:?}", node_id, protocols);
