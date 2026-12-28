@@ -3277,9 +3277,12 @@ pub(crate) fn apply_zero_conf_splice_min_depths(
 pub(crate) fn total_anchor_channels_reserve_sats(
 	channel_manager: &ChannelManager, config: &Config,
 ) -> u64 {
-	let num_reserved_channels = channel_manager
-		.list_channels()
-		.into_iter()
+	anchor_channels_reserve_sats(&channel_manager.list_channels(), config)
+}
+
+pub(crate) fn anchor_channels_reserve_sats(channels: &[LdkChannelDetails], config: &Config) -> u64 {
+	let num_reserved_channels = channels
+		.iter()
 		.filter(|c| {
 			!config
 				.anchor_channels_config

@@ -1078,6 +1078,16 @@ where
 					.get(&user_channel_id)
 					.copied();
 
+				// Other outbound channels still awaiting funding are checked once it's their turn.
+				let mut channels = self.channel_manager.list_channels();
+				channels.retain(|c| {
+					c.user_channel_id == user_channel_id
+						|| !c.is_outbound
+						|| c.funding_txo.is_some()
+				});
+				let cur_anchor_reserve_sats =
+					crate::anchor_channels_reserve_sats(&channels, &self.config);
+
 				// Sign the final funding transaction and broadcast it.
 				let channel_amount = Amount::from_sat(channel_value_satoshis);
 				let funding_transaction = self
@@ -1085,6 +1095,7 @@ where
 					.create_funding_transaction(
 						output_script.clone(),
 						channel_amount,
+						cur_anchor_reserve_sats,
 						confirmation_target,
 						locktime,
 						fee_rate_override,

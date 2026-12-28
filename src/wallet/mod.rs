@@ -1893,8 +1893,8 @@ impl Wallet {
 	}
 
 	pub(crate) async fn create_funding_transaction(
-		&self, output_script: ScriptBuf, amount: Amount, confirmation_target: ConfirmationTarget,
-		locktime: LockTime, fee_rate: Option<FeeRate>,
+		&self, output_script: ScriptBuf, amount: Amount, cur_anchor_reserve_sats: u64,
+		confirmation_target: ConfirmationTarget, locktime: LockTime, fee_rate: Option<FeeRate>,
 	) -> Result<Transaction, Error> {
 		// Use the set fee_rate or default to fee estimation.
 		let fee_rate =
@@ -1903,7 +1903,10 @@ impl Wallet {
 		let (tx, change_set) = {
 			let mut locked_wallet = self.inner.lock().expect("lock");
 			let mut tx_builder = locked_wallet.build_tx();
-			tx_builder.add_recipient(output_script, amount).fee_rate(fee_rate).nlocktime(locktime);
+			tx_builder
+				.add_recipient(output_script.clone(), amount)
+				.fee_rate(fee_rate)
+				.nlocktime(locktime);
 
 			let mut psbt = match tx_builder.finish() {
 				Ok(psbt) => {
@@ -1915,6 +1918,63 @@ impl Wallet {
 					return Err(err.into());
 				},
 			};
+
+			// Check the reserve again, as other channels may have been funded since this one was opened.
+			let (_, spendable_sats) = self.get_balances_inner(&locked_wallet, 0)?;
+			let retained_sats = |wallet: &bdk_wallet::Wallet, tx: &Transaction| -> u64 {
+				let spent_sats: u64 = tx
+					.input
+					.iter()
+					.filter_map(|txin| wallet.get_utxo(txin.previous_output))
+					.filter(|utxo| {
+						utxo.chain_position.is_confirmed()
+							|| utxo.keychain == KeychainKind::Internal
+					})
+					.map(|utxo| utxo.txout.value.to_sat())
+					.sum();
+				let (_, change) = wallet.sent_and_received(tx);
+				spendable_sats.saturating_sub(spent_sats).saturating_add(change.to_sat())
+			};
+			// As when draining the wallet, a reserve below the dust limit isn't retained.
+			if cur_anchor_reserve_sats > DUST_LIMIT_SATS
+				&& retained_sats(&locked_wallet, &psbt.unsigned_tx) < cur_anchor_reserve_sats
+			{
+				// Spend every coin, as `get_max_funding_amount` assumes, to keep the reserve.
+				let release_change = |wallet: &mut bdk_wallet::Wallet, tx: &Transaction| {
+					for txout in &tx.output {
+						if let Some((keychain, index)) =
+							wallet.derivation_of_spk(txout.script_pubkey.clone())
+						{
+							wallet.unmark_used(keychain, index);
+						}
+					}
+				};
+				release_change(&mut locked_wallet, &psbt.unsigned_tx);
+
+				let mut tx_builder = locked_wallet.build_tx();
+				tx_builder
+					.add_recipient(output_script, amount)
+					.drain_wallet()
+					.fee_rate(fee_rate)
+					.nlocktime(locktime);
+				let fallback_psbt = tx_builder.finish().map_err(|err| {
+					log_error!(self.logger, "Failed to create funding transaction: {}", err);
+					Error::InsufficientFunds
+				})?;
+				let fallback_retained_sats =
+					retained_sats(&locked_wallet, &fallback_psbt.unsigned_tx);
+				if fallback_retained_sats < cur_anchor_reserve_sats {
+					release_change(&mut locked_wallet, &fallback_psbt.unsigned_tx);
+					log_error!(
+						self.logger,
+						"Unable to fund channel due to insufficient funds. Retained: {}sats, Required anchor reserve: {}sats",
+						fallback_retained_sats,
+						cur_anchor_reserve_sats,
+					);
+					return Err(Error::InsufficientFunds);
+				}
+				psbt = fallback_psbt;
+			}
 
 			match locked_wallet.sign_with_signers(
 				&mut psbt,
@@ -2411,12 +2471,31 @@ impl Wallet {
 		// Use a dummy P2WSH script (34 bytes) to match the size of a real funding output.
 		let dummy_p2wsh_script = ScriptBuf::new().to_p2wsh();
 
-		let (max_amount, _) = self.get_max_drain_amount(
+		let (mut max_amount, _) = self.get_max_drain_amount(
 			&mut locked_wallet,
-			dummy_p2wsh_script,
+			dummy_p2wsh_script.clone(),
 			cur_anchor_reserve_sats,
 			fee_rate,
 		)?;
+
+		if cur_anchor_reserve_sats > DUST_LIMIT_SATS {
+			// Price the fee the same way `create_funding_transaction` does, with change as the drain.
+			let change_address = locked_wallet.peek_address(KeychainKind::Internal, 0);
+			let mut tx_builder = locked_wallet.build_tx();
+			tx_builder
+				.add_recipient(dummy_p2wsh_script, Amount::from_sat(max_amount))
+				.drain_wallet()
+				.drain_to(change_address.address.script_pubkey())
+				.fee_rate(fee_rate);
+			let psbt = tx_builder.finish()?;
+
+			let (_, change) = locked_wallet.sent_and_received(&psbt.unsigned_tx);
+			let change = change.to_sat();
+			max_amount = (max_amount + change).saturating_sub(cur_anchor_reserve_sats);
+			if max_amount < DUST_LIMIT_SATS {
+				return Err(Error::InsufficientFunds);
+			}
+		}
 
 		Ok(max_amount)
 	}
@@ -13406,6 +13485,7 @@ mod tests {
 			.create_funding_transaction(
 				funding_script,
 				Amount::from_sat(amount_sat),
+				0,
 				ConfirmationTarget::ChannelFunding,
 				LockTime::ZERO,
 				None,
@@ -13454,6 +13534,68 @@ mod tests {
 		drop(wallet);
 		let wallet = new_test_wallet(store, true).await;
 		assert!(all_locked(&wallet, &first) && all_locked(&wallet, &second));
+	}
+
+	#[tokio::test]
+	async fn funding_transaction_retains_anchor_reserve() {
+		let store: Arc<DynStore> = Arc::new(DynStoreWrapper(InMemoryStore::new()));
+		let wallet = new_test_wallet(store, false).await;
+		insert_confirmed_tx(&wallet, wallet_paying_tx(&wallet, 1), 1);
+
+		let fund = |amount_sat, fee_rate: Option<FeeRate>| {
+			wallet.create_funding_transaction(
+				ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([7; 32])),
+				Amount::from_sat(amount_sat),
+				25_000,
+				ConfirmationTarget::ChannelFunding,
+				LockTime::ZERO,
+				fee_rate,
+			)
+		};
+
+		// The wallet holds 90,000 sats, so only the fee would come out of the reserve.
+		assert_eq!(fund(65_000, None).await.unwrap_err(), Error::InsufficientFunds);
+		assert_eq!(locked_outpoint_count(&wallet), 0);
+
+		// At the regtest fee floor, a different output layout can round the fee down by 1 sat.
+		let fee_rate = FeeRate::from_sat_per_kwu(253);
+		let max_amount_sat = wallet.get_max_funding_amount(25_000, fee_rate).unwrap();
+		let funding_tx = fund(max_amount_sat, Some(fee_rate)).await.unwrap();
+		let (_, change) = wallet.inner.lock().unwrap().sent_and_received(&funding_tx);
+		assert!(change.to_sat() >= 25_000);
+		let inputs = spent_outpoints(&funding_tx);
+		wallet.release_inputs_and_outputs(inputs, funding_tx.output).await.unwrap();
+
+		// At 1,000 sat/kwu, the confirmed coin alone pays for the channel with no change, so
+		// keeping the reserve takes the smaller unconfirmed deposit.
+		let mut deposit = wallet_paying_tx(&wallet, 2);
+		deposit.output[0].value = Amount::from_sat(50_000);
+		let deposit_outpoint = OutPoint::new(deposit.compute_txid(), 0);
+		apply_unconfirmed_txs(&wallet, [(deposit, 1)]);
+		let funding_tx = fund(89_514, None).await.unwrap();
+		let inputs = spent_outpoints(&funding_tx);
+		assert_eq!(inputs.len(), 2);
+		assert!(inputs.contains(&deposit_outpoint));
+		{
+			let mut locked_wallet = wallet.inner.lock().unwrap();
+			let (_, change) = locked_wallet.sent_and_received(&funding_tx);
+			assert!(change.to_sat() >= 25_000);
+			let change_output = funding_tx
+				.output
+				.iter()
+				.find(|o| locked_wallet.is_mine(o.script_pubkey.clone()))
+				.unwrap();
+			let next_change = locked_wallet.next_unused_address(KeychainKind::Internal);
+			assert_ne!(next_change.address.script_pubkey(), change_output.script_pubkey);
+		}
+		wallet.release_inputs_and_outputs(inputs, funding_tx.output).await.unwrap();
+
+		// The wallet can still fund up to the estimated maximum using both coins.
+		let fee_rate = wallet.fee_estimator.estimate_fee_rate(ConfirmationTarget::ChannelFunding);
+		let max_amount_sat = wallet.get_max_funding_amount(25_000, fee_rate).unwrap();
+		assert!(max_amount_sat > 90_000);
+		fund(max_amount_sat, None).await.unwrap();
+		assert_eq!(locked_outpoint_count(&wallet), 2);
 	}
 
 	#[tokio::test]
