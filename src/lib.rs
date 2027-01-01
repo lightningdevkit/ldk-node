@@ -164,6 +164,7 @@ use lightning::routing::gossip::NodeAlias;
 use lightning::sign::EntropySource;
 use lightning::util::config::{ChannelConfig as LdkChannelConfig, ChannelConfigUpdate};
 use lightning::util::persist::KVStore;
+use lightning::util::ser::Writeable;
 use lightning::util::wallet_utils::{ConfirmedUtxo, Wallet as LdkWallet};
 use lightning_background_processor::process_events_async;
 pub use lightning_invoice;
@@ -3007,21 +3008,27 @@ impl Node {
 	/// Exports the current state of the scorer. The result can be shared with and merged by light nodes that only have
 	/// a limited view of the network.
 	pub fn export_pathfinding_scores(&self) -> Result<Vec<u8>, Error> {
-		self.runtime
-			.block_on(KVStore::read(
-				&*self.kv_store,
-				lightning::util::persist::SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
-				lightning::util::persist::SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
-				lightning::util::persist::SCORER_PERSISTENCE_KEY,
-			))
-			.map_err(|e| {
+		match self.runtime.block_on(KVStore::read(
+			&*self.kv_store,
+			lightning::util::persist::SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
+			lightning::util::persist::SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+			lightning::util::persist::SCORER_PERSISTENCE_KEY,
+		)) {
+			Ok(scores) => Ok(scores),
+			Err(e) if e.kind() == lightning::io::ErrorKind::NotFound => {
+				// The scorer exists in memory from build, but it is not written until the
+				// background processor persists it.
+				Ok(self.scorer.lock().expect("lock").encode())
+			},
+			Err(e) => {
 				log_error!(
 					self.logger,
 					"Failed to access store while exporting pathfinding scores: {}",
 					e
 				);
-				Error::PersistenceFailed
-			})
+				Err(Error::PersistenceFailed)
+			},
+		}
 	}
 
 	/// Return the features used in node announcement.

@@ -58,9 +58,17 @@ use ldk_node::{
 use lightning::chain::channelmonitor::ANTI_REORG_DELAY;
 use lightning::ln::channelmanager::{PaymentId, BREAKDOWN_TIMEOUT};
 use lightning::ln::msgs::SocketAddress;
-use lightning::routing::gossip::{NodeAlias, NodeId};
+use lightning::routing::gossip::{NetworkGraph, NodeAlias, NodeId};
 use lightning::routing::router::RouteParametersConfig;
-use lightning::util::persist::{KVStore, PageToken, PaginatedKVStore, PaginatedListResponse};
+use lightning::routing::scoring::{
+	ChannelLiquidities, ProbabilisticScorer, ProbabilisticScoringDecayParameters,
+};
+use lightning::util::logger::{Logger, Record};
+use lightning::util::persist::{
+	KVStore, PageToken, PaginatedKVStore, PaginatedListResponse, SCORER_PERSISTENCE_KEY,
+	SCORER_PERSISTENCE_PRIMARY_NAMESPACE, SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+};
+use lightning::util::ser::{Readable, Writeable};
 use lightning_invoice::{Bolt11InvoiceDescription, Description};
 use lightning_types::payment::{PaymentHash, PaymentPreimage};
 use log::LevelFilter;
@@ -2101,6 +2109,181 @@ async fn start_stop_with_pathfinding_scores_sync() {
 	let node = builder.build(config.node_entropy.into()).unwrap();
 	node.start().unwrap();
 	node.stop().unwrap();
+}
+
+struct NullLogger;
+
+impl Logger for NullLogger {
+	fn log(&self, _record: Record) {}
+}
+
+fn empty_pathfinding_scores(network: bitcoin::Network) -> Vec<u8> {
+	let logger = Arc::new(NullLogger);
+	let graph = Arc::new(NetworkGraph::new(network, Arc::clone(&logger)));
+	ProbabilisticScorer::new(ProbabilisticScoringDecayParameters::default(), graph, logger).encode()
+}
+
+fn decode_pathfinding_scores(scores: &[u8]) -> ChannelLiquidities {
+	<ChannelLiquidities as Readable>::read(&mut &scores[..]).expect("exported scores decode")
+}
+
+/// A store that can fail scorer reads with a real storage error after the node is built.
+#[derive(Clone)]
+struct ScorerReadFailingStore {
+	inner: Arc<InMemoryStore>,
+	fail_scorer_reads: Arc<AtomicBool>,
+}
+
+impl KVStore for ScorerReadFailingStore {
+	fn read(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str,
+	) -> impl Future<Output = Result<Vec<u8>, lightning::io::Error>> + 'static + Send {
+		let fail = self.fail_scorer_reads.load(Ordering::Acquire)
+			&& primary_namespace == SCORER_PERSISTENCE_PRIMARY_NAMESPACE
+			&& secondary_namespace == SCORER_PERSISTENCE_SECONDARY_NAMESPACE
+			&& key == SCORER_PERSISTENCE_KEY;
+		let read = KVStore::read(&*self.inner, primary_namespace, secondary_namespace, key);
+		async move {
+			if fail {
+				Err(lightning::io::Error::new(
+					lightning::io::ErrorKind::Other,
+					"injected scorer read failure",
+				))
+			} else {
+				read.await
+			}
+		}
+	}
+
+	fn write(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, buf: Vec<u8>,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		KVStore::write(&*self.inner, primary_namespace, secondary_namespace, key, buf)
+	}
+
+	fn remove(
+		&self, primary_namespace: &str, secondary_namespace: &str, key: &str, lazy: bool,
+	) -> impl Future<Output = Result<(), lightning::io::Error>> + 'static + Send {
+		KVStore::remove(&*self.inner, primary_namespace, secondary_namespace, key, lazy)
+	}
+
+	fn list(
+		&self, primary_namespace: &str, secondary_namespace: &str,
+	) -> impl Future<Output = Result<Vec<String>, lightning::io::Error>> + 'static + Send {
+		KVStore::list(&*self.inner, primary_namespace, secondary_namespace)
+	}
+}
+
+impl PaginatedKVStore for ScorerReadFailingStore {
+	fn list_paginated(
+		&self, primary_namespace: &str, secondary_namespace: &str, page_token: Option<PageToken>,
+	) -> impl Future<Output = Result<PaginatedListResponse, lightning::io::Error>> + 'static + Send
+	{
+		PaginatedKVStore::list_paginated(
+			&*self.inner,
+			primary_namespace,
+			secondary_namespace,
+			page_token,
+		)
+	}
+}
+
+// Export must succeed before the background processor persists the scorer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn export_pathfinding_scores_succeeds_on_fresh_node() {
+	let config = random_config();
+	let builder = Builder::from_config(config.node_config.clone());
+	let node = builder.build(config.node_entropy.into()).unwrap();
+
+	let scores = node.export_pathfinding_scores().expect("fresh node export");
+	assert!(!scores.is_empty());
+	let decoded = decode_pathfinding_scores(&scores);
+	assert_eq!(decoded.encode(), scores);
+	assert_eq!(scores, empty_pathfinding_scores(config.node_config.network));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn export_pathfinding_scores_returns_persisted_scores_after_stop_and_restart() {
+	let (bitcoind, electrsd) = setup_bitcoind_and_electrsd();
+	let chain_source = random_chain_source(&bitcoind, &electrsd);
+	let config = random_config();
+	let store = TestSyncStore::new(config.node_config.storage_dir_path.clone().into());
+
+	let mut builder = Builder::from_config(config.node_config.clone());
+	configure_chain_source(&chain_source, &mut builder, &config);
+	let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+
+	let fresh_scores = node.export_pathfinding_scores().expect("export before start");
+	assert_eq!(fresh_scores, empty_pathfinding_scores(config.node_config.network));
+	assert!(KVStore::read(
+		&store,
+		SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
+		SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+		SCORER_PERSISTENCE_KEY,
+	)
+	.await
+	.is_err());
+
+	node.start().unwrap();
+	let started_scores = node.export_pathfinding_scores().expect("export after start");
+	decode_pathfinding_scores(&started_scores);
+	node.stop().unwrap();
+
+	let persisted_scores = KVStore::read(
+		&store,
+		SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
+		SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+		SCORER_PERSISTENCE_KEY,
+	)
+	.await
+	.expect("scorer persisted on stop");
+	assert_eq!(node.export_pathfinding_scores().unwrap(), persisted_scores);
+	decode_pathfinding_scores(&persisted_scores);
+
+	// Keep a stored blob that differs from the in memory encoding so export must read the store.
+	let mut distinct_persisted_scores = persisted_scores.clone();
+	distinct_persisted_scores.push(0);
+	KVStore::write(
+		&store,
+		SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
+		SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+		SCORER_PERSISTENCE_KEY,
+		distinct_persisted_scores.clone(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(node.export_pathfinding_scores().unwrap(), distinct_persisted_scores);
+
+	KVStore::write(
+		&store,
+		SCORER_PERSISTENCE_PRIMARY_NAMESPACE,
+		SCORER_PERSISTENCE_SECONDARY_NAMESPACE,
+		SCORER_PERSISTENCE_KEY,
+		persisted_scores.clone(),
+	)
+	.await
+	.unwrap();
+	drop(node);
+
+	let mut builder = Builder::from_config(config.node_config.clone());
+	configure_chain_source(&chain_source, &mut builder, &config);
+	let restarted_node = builder.build_with_store(config.node_entropy.into(), store).unwrap();
+	assert_eq!(restarted_node.export_pathfinding_scores().unwrap(), persisted_scores);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn export_pathfinding_scores_reports_storage_read_errors() {
+	let config = random_config();
+	let store = ScorerReadFailingStore {
+		inner: Arc::new(InMemoryStore::new()),
+		fail_scorer_reads: Arc::new(AtomicBool::new(false)),
+	};
+	let builder = Builder::from_config(config.node_config.clone());
+	let node = builder.build_with_store(config.node_entropy.into(), store.clone()).unwrap();
+
+	node.export_pathfinding_scores().expect("fresh custom store export");
+	store.fail_scorer_reads.store(true, Ordering::Release);
+	assert_eq!(node.export_pathfinding_scores(), Err(NodeError::PersistenceFailed));
 }
 
 // A `start` that fails part-way through has to wind down whatever it already spawned. Here we take
